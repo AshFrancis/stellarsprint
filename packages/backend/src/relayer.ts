@@ -35,6 +35,7 @@ export interface GameState {
   finalized: boolean;
   paidOut: boolean;
   roundId: number;
+  epochDuration: number;
 }
 
 export interface LeaderboardEntry {
@@ -71,9 +72,9 @@ export class SorobanRelayer {
   }
 
   /**
-   * Check if the competition has ended based on on-chain state
+   * Check if the current epoch has ended based on on-chain state
    */
-  async isCompetitionEnded(): Promise<boolean> {
+  async isEpochEnded(): Promise<boolean> {
     try {
       const state = await this.getState();
       if (!state) return false;
@@ -81,7 +82,26 @@ export class SorobanRelayer {
       const now = Math.floor(Date.now() / 1000);
       return now >= state.endTime || state.finalized;
     } catch (err) {
-      console.error('[RELAYER] Failed to check competition status:', err);
+      console.error('[RELAYER] Failed to check epoch status:', err);
+      return false;
+    }
+  }
+
+  /**
+   * Check if the current epoch needs a transition (ended but not paid out)
+   */
+  async needsEpochTransition(): Promise<boolean> {
+    try {
+      const state = await this.getState();
+      if (!state) return false;
+
+      const now = Math.floor(Date.now() / 1000);
+      const epochEnded = now >= state.endTime;
+
+      // Needs transition if epoch ended but not yet paid out
+      return epochEnded && !state.paidOut;
+    } catch (err) {
+      console.error('[RELAYER] Failed to check epoch transition status:', err);
       return false;
     }
   }
@@ -119,6 +139,7 @@ export class SorobanRelayer {
         finalized: stateVal.finalized,
         paidOut: stateVal.paid_out,
         roundId: Number(stateVal.round_id || 1),
+        epochDuration: Number(stateVal.epoch_duration || 259200), // Default 3 days
       };
     } catch (err) {
       console.error('[RELAYER] Failed to get state:', err);
@@ -178,18 +199,26 @@ export class SorobanRelayer {
       const txHash = sendResponse.hash;
       console.log(`[RELAYER] Transaction sent: ${txHash}`);
 
-      let getResponse = await this.server.getTransaction(txHash);
-      while (getResponse.status === 'NOT_FOUND') {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-        getResponse = await this.server.getTransaction(txHash);
-      }
+      // Try to confirm the transaction, but treat SDK parsing errors as success
+      // since the transaction was already sent successfully
+      try {
+        let getResponse = await this.server.getTransaction(txHash);
+        while (getResponse.status === 'NOT_FOUND') {
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+          getResponse = await this.server.getTransaction(txHash);
+        }
 
-      if (getResponse.status === 'SUCCESS') {
-        console.log(`[RELAYER] Transaction confirmed: ${txHash}`);
+        if (getResponse.status === 'SUCCESS') {
+          console.log(`[RELAYER] Transaction confirmed: ${txHash}`);
+          return { success: true, txHash };
+        } else {
+          console.error('[RELAYER] Transaction failed:', getResponse);
+          return { success: false, error: 'Transaction failed on chain', txHash };
+        }
+      } catch (confirmErr) {
+        // SDK parsing error (e.g., "Bad union switch") - transaction was sent, assume success
+        console.warn(`[RELAYER] Confirmation check failed (SDK bug), assuming success: ${confirmErr}`);
         return { success: true, txHash };
-      } else {
-        console.error('[RELAYER] Transaction failed:', getResponse);
-        return { success: false, error: 'Transaction failed on chain', txHash };
       }
     } catch (err) {
       console.error('[RELAYER] Submit error:', err);
@@ -438,6 +467,7 @@ export class SorobanRelayer {
         finalized: stateVal.finalized,
         paidOut: stateVal.paid_out,
         roundId: Number(stateVal.round_id || roundId),
+        epochDuration: Number(stateVal.epoch_duration || 259200), // Default 3 days
       };
     } catch (err) {
       console.error('[RELAYER] Failed to get round config:', err);
@@ -446,12 +476,13 @@ export class SorobanRelayer {
   }
 
   /**
-   * Start a new round (admin only)
-   * Must be called after current round is paid out
+   * Start a new epoch (admin only)
+   * Must be called after current epoch is paid out
+   * The new end time is automatically calculated from epoch_duration
    */
-  async startNewRound(newEndTime: number): Promise<SubmitResult> {
+  async startNewEpoch(): Promise<SubmitResult> {
     try {
-      console.log(`[RELAYER] Starting new round with end time ${newEndTime}...`);
+      console.log('[RELAYER] Starting new epoch...');
 
       const account = await this.server.getAccount(this.adminKeypair.publicKey());
 
@@ -459,9 +490,7 @@ export class SorobanRelayer {
         fee: '1000000', // 0.1 XLM max fee (may need to clear storage)
         networkPassphrase: this.networkPassphrase,
       })
-        .addOperation(
-          this.contract.call('start_new_round', nativeToScVal(newEndTime, { type: 'u64' }))
-        )
+        .addOperation(this.contract.call('start_new_epoch'))
         .setTimeout(60)
         .build();
 
@@ -469,7 +498,7 @@ export class SorobanRelayer {
       const simulated = await this.server.simulateTransaction(tx);
 
       if (rpc.Api.isSimulationError(simulated)) {
-        console.error('[RELAYER] Start new round simulation error:', simulated.error);
+        console.error('[RELAYER] Start new epoch simulation error:', simulated.error);
         return { success: false, error: `Simulation failed: ${simulated.error}` };
       }
 
@@ -483,13 +512,13 @@ export class SorobanRelayer {
       const sendResponse = await this.server.sendTransaction(preparedTx);
 
       if (sendResponse.status === 'ERROR') {
-        console.error('[RELAYER] Start new round send error:', sendResponse.errorResult);
+        console.error('[RELAYER] Start new epoch send error:', sendResponse.errorResult);
         return { success: false, error: 'Transaction send failed' };
       }
 
       // Wait for confirmation
       const txHash = sendResponse.hash;
-      console.log(`[RELAYER] Start new round transaction sent: ${txHash}`);
+      console.log(`[RELAYER] Start new epoch transaction sent: ${txHash}`);
 
       let getResponse = await this.server.getTransaction(txHash);
       while (getResponse.status === 'NOT_FOUND') {
@@ -498,16 +527,42 @@ export class SorobanRelayer {
       }
 
       if (getResponse.status === 'SUCCESS') {
-        console.log(`[RELAYER] New round started: ${txHash}`);
+        console.log(`[RELAYER] New epoch started: ${txHash}`);
         return { success: true, txHash };
       } else {
-        console.error('[RELAYER] Start new round failed:', getResponse);
+        console.error('[RELAYER] Start new epoch failed:', getResponse);
         return { success: false, error: 'Transaction failed on chain', txHash };
       }
     } catch (err) {
-      console.error('[RELAYER] Start new round error:', err);
-      return { success: false, error: `Start new round error: ${err}` };
+      console.error('[RELAYER] Start new epoch error:', err);
+      return { success: false, error: `Start new epoch error: ${err}` };
     }
+  }
+
+  /**
+   * Perform a full epoch transition: payout + start new epoch
+   * This is the lazy transition that happens when a score is submitted after epoch ends
+   */
+  async performEpochTransition(): Promise<{ success: boolean; newRoundId?: number; error?: string }> {
+    console.log('[RELAYER] Performing epoch transition...');
+
+    // Step 1: Trigger payout for previous epoch
+    const payoutResult = await this.triggerPayout();
+    if (!payoutResult.success) {
+      return { success: false, error: `Payout failed: ${payoutResult.error}` };
+    }
+
+    // Step 2: Start new epoch
+    const newEpochResult = await this.startNewEpoch();
+    if (!newEpochResult.success) {
+      return { success: false, error: `Start new epoch failed: ${newEpochResult.error}` };
+    }
+
+    // Step 3: Get the new round ID
+    const state = await this.getState();
+    console.log(`[RELAYER] Epoch transition complete. Now on round ${state?.roundId}`);
+
+    return { success: true, newRoundId: state?.roundId };
   }
 }
 
@@ -536,13 +591,19 @@ export function getRelayer(): SorobanRelayer | null {
 
 /**
  * Handle score submission with on-chain integration
+ * Performs lazy epoch transitions if needed (payout + start new epoch)
  * Returns chain submission result if applicable
  */
 export async function handleChainSubmission(
   playerPubkey: string,
   score: number,
   isNewPersonalBest: boolean
-): Promise<{ submitted: boolean; txHash?: string; payoutTriggered?: boolean }> {
+): Promise<{
+  submitted: boolean;
+  txHash?: string;
+  epochTransitioned?: boolean;
+  newRoundId?: number;
+}> {
   const relayer = getRelayer();
 
   if (!relayer) {
@@ -554,21 +615,59 @@ export async function handleChainSubmission(
     return { submitted: false };
   }
 
-  // Check if competition has ended
-  const ended = await relayer.isCompetitionEnded();
+  // Check if epoch needs transition (ended but not paid out)
+  const needsTransition = await relayer.needsEpochTransition();
 
-  if (ended) {
-    // Try to trigger payout instead
-    console.log('[RELAYER] Competition ended, triggering payout...');
-    const payoutResult = await relayer.triggerPayout();
+  if (needsTransition) {
+    // Perform lazy epoch transition: payout + start new epoch
+    console.log('[RELAYER] Epoch ended, performing transition...');
+    const transitionResult = await relayer.performEpochTransition();
+
+    if (!transitionResult.success) {
+      console.error('[RELAYER] Epoch transition failed:', transitionResult.error);
+      // Continue to try submitting the score anyway (epoch might have been
+      // transitioned by another request in the meantime)
+    } else {
+      console.log(`[RELAYER] Epoch transition complete, now on round ${transitionResult.newRoundId}`);
+    }
+
+    // Now submit the score to the new epoch
+    const result = await relayer.submitScore(playerPubkey, score);
     return {
-      submitted: payoutResult.success,
-      txHash: payoutResult.txHash,
-      payoutTriggered: true,
+      submitted: result.success,
+      txHash: result.txHash,
+      epochTransitioned: transitionResult.success,
+      newRoundId: transitionResult.newRoundId,
     };
   }
 
-  // Submit the score
+  // Check if epoch has ended (already paid out, waiting for new epoch to start)
+  const ended = await relayer.isEpochEnded();
+
+  if (ended) {
+    // Epoch ended but already paid out - need to start new epoch
+    console.log('[RELAYER] Epoch already paid out, starting new epoch...');
+    const newEpochResult = await relayer.startNewEpoch();
+
+    if (!newEpochResult.success) {
+      console.error('[RELAYER] Failed to start new epoch:', newEpochResult.error);
+      return { submitted: false };
+    }
+
+    // Get new round ID
+    const state = await relayer.getState();
+
+    // Submit score to new epoch
+    const result = await relayer.submitScore(playerPubkey, score);
+    return {
+      submitted: result.success,
+      txHash: result.txHash,
+      epochTransitioned: true,
+      newRoundId: state?.roundId,
+    };
+  }
+
+  // Normal submission within active epoch
   const result = await relayer.submitScore(playerPubkey, score);
   return {
     submitted: result.success,

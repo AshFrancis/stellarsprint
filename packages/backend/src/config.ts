@@ -30,8 +30,8 @@ export function loadConfig(): Config {
 
     soroban: {
       enabled: process.env.ENABLE_CHAIN_SUBMISSION === 'true',
-      rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
-      networkPassphrase: process.env.STELLAR_NETWORK || 'Test SDF Network ; September 2015',
+      rpcUrl: process.env.SOROBAN_RPC_URL || 'https://rpc.lightsail.network',
+      networkPassphrase: process.env.STELLAR_NETWORK || 'Public Global Stellar Network ; September 2015',
       contractId: process.env.CONTRACT_ID || '',
       adminSecret: process.env.ADMIN_SECRET || '',
     },

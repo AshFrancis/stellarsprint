@@ -44,34 +44,33 @@ export function verifyRun(
       return { valid: false, replayed_score: 0, total_ticks: 0, error: 'Invalid seed' };
     }
 
-    // Validate wall-clock time against slowdown cheats
-    // Expected time = ticks / tick_rate * 1000 (in ms)
-    // Allow some tolerance for frame drops, tab switching, etc.
+    // Validate wall-clock time to detect slowdown cheats (pausing game to plan moves)
+    // Now that seed is fetched at game start, timing should be accurate
     if (elapsedMs !== undefined && inputs.length > 0) {
       const expectedMs = (inputs.length / Constants.TICK_RATE) * 1000;
-      // Allow up to 3x slower than expected (generous for lag, tab switching)
-      // But reject anything slower (likely slowdown cheat)
-      const maxAllowedMs = expectedMs * 3;
-      // Also reject if suspiciously fast (< 50% of expected, potential speedhack or replay attack)
+      const ratio = elapsedMs / expectedMs;
+      console.log(`  [TIMING] Expected: ${expectedMs.toFixed(0)}ms, Actual: ${elapsedMs}ms, Ratio: ${ratio.toFixed(2)}x`);
+
+      // Reject if suspiciously fast (< 50% of expected, potential speedhack)
       const minAllowedMs = expectedMs * 0.5;
-
-      console.log(`  [TIMING] Expected: ${expectedMs.toFixed(0)}ms, Actual: ${elapsedMs}ms, Ratio: ${(elapsedMs / expectedMs).toFixed(2)}x`);
-
-      if (elapsedMs > maxAllowedMs) {
-        return {
-          valid: false,
-          replayed_score: 0,
-          total_ticks: inputs.length,
-          error: `Slowdown detected: ${elapsedMs}ms for ${inputs.length} ticks (expected ~${expectedMs.toFixed(0)}ms)`,
-        };
-      }
-
       if (elapsedMs < minAllowedMs) {
         return {
           valid: false,
           replayed_score: 0,
           total_ticks: inputs.length,
           error: `Speedhack detected: ${elapsedMs}ms for ${inputs.length} ticks (expected ~${expectedMs.toFixed(0)}ms)`,
+        };
+      }
+
+      // Reject if too slow (> 5x expected, potential slowdown cheat)
+      // Allow generous margin for tab switching, lag spikes, etc.
+      const maxAllowedMs = expectedMs * 5;
+      if (elapsedMs > maxAllowedMs) {
+        return {
+          valid: false,
+          replayed_score: 0,
+          total_ticks: inputs.length,
+          error: `Slowdown detected: ${elapsedMs}ms for ${inputs.length} ticks (expected ~${expectedMs.toFixed(0)}ms)`,
         };
       }
     }

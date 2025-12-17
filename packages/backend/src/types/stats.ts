@@ -17,7 +17,8 @@ export interface RunStats {
 export interface PlayerStats {
   pubkey: string;
   discordName: string;
-  personalBest: number;
+  personalBestAllTime: number; // Highest score ever
+  personalBestThisEpoch: number; // Highest score this epoch
   totalDeaths: number; // only from real runs
   totalDistanceMeters: number; // only from real runs
   totalJumps: number;
@@ -41,7 +42,7 @@ export interface GlobalStats {
 }
 
 /**
- * Leaderboard entry for API responses
+ * Leaderboard entry for API responses (best per player)
  */
 export interface LeaderboardEntry {
   rank: number;
@@ -49,6 +50,18 @@ export interface LeaderboardEntry {
   discordName: string;
   score: number;
   totalRuns: number;
+}
+
+/**
+ * Top run entry for API responses (individual runs, can have multiple per player)
+ */
+export interface TopRunEntry {
+  rank: number;
+  pubkey: string;
+  discordName: string;
+  score: number;
+  runId: string;
+  timestamp: number;
 }
 
 /**
