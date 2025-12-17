@@ -31,6 +31,7 @@ export class GameSimulation {
   private jumpCount = 0;
   private doubleJumpCount = 0;
   private dashCount = 0;
+  private slowdownCount = 0;
 
   // Track if player has left the tutorial platform (for scoring)
   private hasLeftTutorialPlatform = false;
@@ -63,6 +64,8 @@ export class GameSimulation {
         dashesRemaining: 1,
         isSlowingDown: false,
         slowdownTicks: 0,
+        slowdownsRemaining: 1,
+        slowdownTargetSpeed: 0,
       },
       platforms: [],
       obstacles: [],
@@ -295,9 +298,10 @@ export class GameSimulation {
    * Advance simulation by one tick with given input
    * Returns true if game is still running, false if player died
    */
-  // Track if jump/dash was pressed last tick (for edge detection)
+  // Track if jump/dash/slowdown was pressed last tick (for edge detection)
   private lastJumpPressed: boolean = false;
   private lastDashPressed: boolean = false;
+  private lastSlowdownPressed: boolean = false;
 
   tick(input: Input): boolean {
     if (this.state.player.isDead) return false;
@@ -328,9 +332,39 @@ export class GameSimulation {
     }
     this.lastDashPressed = input.right;
 
+    // Handle slowdown (left arrow) - reduces speed by 1-3 (scaled by current speed), then recovers
+    if (input.left && !this.lastSlowdownPressed && player.slowdownsRemaining > 0 && !player.isSlowingDown) {
+      player.isSlowingDown = true;
+      // Calculate speed reduction: scale from 1 (at speed 6) to 3 (at speed 12)
+      // speedRatio = (currentSpeed - 6) / (12 - 6) = (currentSpeed - 6) / 6
+      const speedRatio = (baseVx - C.BASE_SPEED) / C.BASE_SPEED; // 0 at speed 6, 1 at speed 12
+      const reduction = C.SLOWDOWN_MIN_REDUCTION + fixedMul(C.SLOWDOWN_MAX_REDUCTION - C.SLOWDOWN_MIN_REDUCTION, Math.max(0, Math.min(FIXED_ONE, toFixed(speedRatio))));
+      player.slowdownTargetSpeed = baseVx - reduction; // Store the reduced speed
+      player.slowdownTicks = C.SLOWDOWN_DURATION; // Set duration counter
+      player.slowdownsRemaining--;
+      this.slowdownCount++;
+    }
+    this.lastSlowdownPressed = input.left;
+
     // Apply speed modifiers
     if (player.isDashing) {
       player.vx = baseVx + C.DASH_SPEED_BOOST;
+      // Dashing cancels slowdown
+      player.isSlowingDown = false;
+      player.slowdownTicks = 0;
+    } else if (player.isSlowingDown) {
+      if (player.slowdownTicks > 0) {
+        // Still in slowdown duration - stay at reduced speed
+        player.vx = player.slowdownTargetSpeed;
+        player.slowdownTicks--;
+      } else {
+        // Recovering - accelerate back toward current game speed
+        player.vx = player.vx + C.SLOWDOWN_RECOVERY_RATE;
+        if (player.vx >= baseVx) {
+          player.vx = baseVx;
+          player.isSlowingDown = false;
+        }
+      }
     } else {
       player.vx = baseVx;
     }
@@ -353,11 +387,20 @@ export class GameSimulation {
       player.isGrounded = false;
     }
 
-    // Apply gravity
+    // Apply gravity (fast fall with down arrow when airborne)
     if (!player.isGrounded) {
-      player.vy += C.GRAVITY;
-      if (player.vy > C.MAX_FALL_SPEED) {
-        player.vy = C.MAX_FALL_SPEED;
+      if (input.slide) {
+        // Fast fall - stronger gravity and higher terminal velocity
+        player.vy += C.FAST_FALL_GRAVITY;
+        if (player.vy > C.FAST_FALL_MAX_SPEED) {
+          player.vy = C.FAST_FALL_MAX_SPEED;
+        }
+      } else {
+        // Normal gravity
+        player.vy += C.GRAVITY;
+        if (player.vy > C.MAX_FALL_SPEED) {
+          player.vy = C.MAX_FALL_SPEED;
+        }
       }
     }
 
@@ -445,6 +488,7 @@ export class GameSimulation {
       player.isGrounded = true;
       player.jumpsRemaining = C.MAX_JUMPS;
       player.dashesRemaining = 1;  // Reset dash on landing
+      player.slowdownsRemaining = 1;  // Reset slowdown on landing
     }
 
     // Update scroll to follow player
@@ -464,11 +508,11 @@ export class GameSimulation {
 
     // Score only increases after leaving the tutorial platform
     if (this.hasLeftTutorialPlatform) {
-      // Score based on distance traveled past the tutorial platform
+      // Score based on distance traveled past the tutorial platform (10 points per 100 pixels)
       const distancePastTutorial = this.state.scrollX - this.tutorialPlatformEnd + C.PLAYER_START_X;
       this.state.score = Math.max(
         this.state.score,
-        Math.max(0, fromFixed(distancePastTutorial) / 100)
+        Math.max(0, fromFixed(distancePastTutorial) / 10)
       ) | 0;
     }
 
@@ -511,11 +555,12 @@ export class GameSimulation {
   /**
    * Get stats counters for this run
    */
-  getStats(): { jumpCount: number; doubleJumpCount: number; dashCount: number } {
+  getStats(): { jumpCount: number; doubleJumpCount: number; dashCount: number; slowdownCount: number } {
     return {
       jumpCount: this.jumpCount,
       doubleJumpCount: this.doubleJumpCount,
       dashCount: this.dashCount,
+      slowdownCount: this.slowdownCount,
     };
   }
 }

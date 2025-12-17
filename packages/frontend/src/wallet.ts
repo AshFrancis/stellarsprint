@@ -16,19 +16,33 @@ const STORAGE_KEYS = {
   DISCORD_NAME: 'santarunner_discord_name',
 } as const;
 
-// Network configuration - change to MAINNET for production
-export const REQUIRED_NETWORK = WalletNetwork.TESTNET;
-export const NETWORK_NAME = 'Testnet'; // For display purposes
-export const REQUIRED_NETWORK_PASSPHRASE = 'Test SDF Network ; September 2015';
-
-// For mainnet, use:
-// export const REQUIRED_NETWORK = WalletNetwork.PUBLIC;
-// export const NETWORK_NAME = 'Mainnet';
-// export const REQUIRED_NETWORK_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
+// Network configuration - MAINNET for production
+export const REQUIRED_NETWORK = WalletNetwork.PUBLIC;
+export const NETWORK_NAME = 'Mainnet';
+export const REQUIRED_NETWORK_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
 
 let kit: StellarWalletsKit | null = null;
 let connectedPubkey: string | null = null;
 let selectedWalletId: string | null = null;
+let autoReconnectInProgress = false;
+let userExplicitlyLoggedOut = false;
+
+// Wallet connection listeners
+type WalletConnectionCallback = (pubkey: string | null) => void;
+const walletConnectionListeners: WalletConnectionCallback[] = [];
+
+export function onWalletConnectionChange(callback: WalletConnectionCallback): () => void {
+  walletConnectionListeners.push(callback);
+  // Return unsubscribe function
+  return () => {
+    const index = walletConnectionListeners.indexOf(callback);
+    if (index >= 0) walletConnectionListeners.splice(index, 1);
+  };
+}
+
+function notifyWalletConnectionListeners(pubkey: string | null): void {
+  walletConnectionListeners.forEach(cb => cb(pubkey));
+}
 
 export function initWallet(): StellarWalletsKit {
   if (!kit) {
@@ -148,54 +162,65 @@ export async function validateNetwork(): Promise<string | null> {
 }
 
 /**
+ * Check if auto-reconnect is currently in progress
+ */
+export function isAutoReconnectInProgress(): boolean {
+  return autoReconnectInProgress;
+}
+
+/**
  * Attempt to auto-reconnect to a previously connected wallet
  * Returns the pubkey if successful, null otherwise
  */
 export async function tryAutoReconnect(): Promise<string | null> {
   const stored = getStoredWalletInfo();
+  console.log('[Wallet] tryAutoReconnect - stored info:', stored);
+
   if (!stored) {
+    console.log('[Wallet] No stored wallet info, skipping auto-reconnect');
     return null;
   }
 
+  autoReconnectInProgress = true;
+  console.log('[Wallet] Starting auto-reconnect...');
+
   try {
-    // First check if Freighter is available and on correct network
-    const connected = await isFreighterConnected();
-    if (!connected) {
-      console.log('Freighter not connected, cannot auto-reconnect');
-      return null;
-    }
-
-    // Validate network BEFORE trying to reconnect
-    const wrongNetwork = await validateNetwork();
-    if (wrongNetwork) {
-      console.warn(`Wallet on wrong network: ${wrongNetwork}, expected ${NETWORK_NAME}`);
-      // Don't clear stored data, just don't auto-connect
-      return null;
-    }
-
     const walletKit = initWallet();
 
     // Set the previously used wallet
     walletKit.setWallet(stored.walletId);
     selectedWalletId = stored.walletId;
+    console.log('[Wallet] Set wallet to:', stored.walletId);
 
     // Try to get the address - this will fail if wallet is locked or unavailable
     const { address } = await walletKit.getAddress();
+    console.log('[Wallet] Got address:', address);
 
     // Verify it's the same account
     if (address !== stored.pubkey) {
-      console.warn('Wallet account changed, clearing stored data');
+      console.warn('[Wallet] Wallet account changed, clearing stored data');
       clearStoredWalletInfo();
       return null;
     }
 
+    // Validate network AFTER getting address
+    const wrongNetwork = await validateNetwork();
+    if (wrongNetwork) {
+      console.warn(`[Wallet] Wallet on wrong network: ${wrongNetwork}, expected ${NETWORK_NAME}`);
+      return null;
+    }
+
     connectedPubkey = address;
-    console.log(`Auto-reconnected to wallet: ${address.slice(0, 8)}...`);
+    console.log(`[Wallet] Auto-reconnected to wallet: ${address.slice(0, 8)}...`);
+    notifyWalletConnectionListeners(address);
     return address;
   } catch (err) {
-    console.log('Auto-reconnect failed (wallet may be locked):', err);
+    console.log('[Wallet] Auto-reconnect failed (wallet may be locked):', err);
     // Don't clear stored data - user might unlock wallet later
     return null;
+  } finally {
+    autoReconnectInProgress = false;
+    console.log('[Wallet] Auto-reconnect finished, in progress:', autoReconnectInProgress);
   }
 }
 
@@ -204,16 +229,69 @@ export async function tryAutoReconnect(): Promise<string | null> {
  * Validates network and stores credentials
  */
 export async function connectWallet(): Promise<string> {
+  console.log('[Wallet] connectWallet called, userExplicitlyLoggedOut:', userExplicitlyLoggedOut);
   const walletKit = initWallet();
 
+  // If user explicitly logged out, always show modal so they can pick a different wallet
+  // Otherwise, try to connect directly without modal if Freighter is available
+  if (!userExplicitlyLoggedOut) {
+    try {
+      const freighterConnected = await isFreighterConnected();
+      console.log('[Wallet] Freighter already connected:', freighterConnected);
+
+      if (freighterConnected) {
+        // Freighter is already authorized, connect directly without modal
+        walletKit.setWallet(FREIGHTER_ID);
+        selectedWalletId = FREIGHTER_ID;
+
+        const { address } = await walletKit.getAddress();
+        console.log('[Wallet] Got address directly from Freighter:', address);
+
+        // Validate network
+        const wrongNetwork = await validateNetwork();
+        if (wrongNetwork) {
+          connectedPubkey = null;
+          selectedWalletId = null;
+          throw new Error(`Wrong network! Please switch to ${NETWORK_NAME} in your wallet settings. You're currently on ${wrongNetwork}.`);
+        }
+
+        connectedPubkey = address;
+        notifyWalletConnectionListeners(address);
+        console.log('[Wallet] Storing wallet info:', selectedWalletId, address);
+        storeWalletInfo(selectedWalletId, address);
+
+        return address;
+      }
+    } catch (err) {
+      console.log('[Wallet] Direct Freighter connect failed, falling back to modal:', err);
+    }
+  } else {
+    console.log('[Wallet] User logged out, showing modal for wallet selection');
+  }
+
+  // Reset the flag - after showing modal once, we don't need to force it again
+  userExplicitlyLoggedOut = false;
+
+  // Fall back to modal for wallet selection
   await walletKit.openModal({
     onWalletSelected: async (option) => {
+      console.log('[Wallet] Wallet selected:', option.id);
       walletKit.setWallet(option.id);
       selectedWalletId = option.id;
+    },
+    onClosed: () => {
+      console.log('[Wallet] Modal closed');
     },
   });
 
   const { address } = await walletKit.getAddress();
+  console.log('[Wallet] Got address from modal:', address);
+
+  // If onWalletSelected wasn't called (auto-connect), default to Freighter
+  if (!selectedWalletId) {
+    console.log('[Wallet] No wallet selected via callback, defaulting to FREIGHTER_ID');
+    selectedWalletId = FREIGHTER_ID;
+  }
 
   // Validate network AFTER getting address (wallet is now connected)
   const wrongNetwork = await validateNetwork();
@@ -225,11 +303,11 @@ export async function connectWallet(): Promise<string> {
   }
 
   connectedPubkey = address;
+  notifyWalletConnectionListeners(address);
 
   // Store for auto-reconnect
-  if (selectedWalletId) {
-    storeWalletInfo(selectedWalletId, address);
-  }
+  console.log('[Wallet] Storing wallet info:', selectedWalletId, address);
+  storeWalletInfo(selectedWalletId, address);
 
   return address;
 }
@@ -255,6 +333,7 @@ export async function reconnectWallet(walletId: string): Promise<string> {
   }
 
   connectedPubkey = address;
+  notifyWalletConnectionListeners(address);
   storeWalletInfo(walletId, address);
 
   return address;
@@ -271,7 +350,9 @@ export function isWalletConnected(): boolean {
 export function disconnectWallet(): void {
   connectedPubkey = null;
   selectedWalletId = null;
+  userExplicitlyLoggedOut = true;
   clearStoredWalletInfo();
+  notifyWalletConnectionListeners(null);
 }
 
 /**

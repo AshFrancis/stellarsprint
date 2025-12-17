@@ -24,6 +24,8 @@ export interface SubmitRunResponse {
   is_new_personal_best?: boolean;
   previous_best?: number;
   stats?: RunStats;
+  chain_submitted?: boolean;
+  skipped?: boolean;
 }
 
 export interface LeaderboardEntry {
@@ -57,7 +59,8 @@ export interface GlobalStatsResponse {
 export interface PlayerStatsResponse {
   pubkey: string;
   discordName: string;
-  personalBest: number;
+  personalBestAllTime: number;
+  personalBestThisEpoch: number;
   totalDeaths: number;
   totalDistanceMeters: number;
   totalJumps: number;
@@ -169,5 +172,42 @@ export async function getRounds(): Promise<RoundsResponse> {
 export async function getRoundLeaderboard(roundId: number): Promise<RoundLeaderboardResponse> {
   const res = await fetch(`${API_BASE}/rounds/${roundId}/leaderboard`);
   if (!res.ok) throw new Error(`Failed to get round leaderboard: ${res.status}`);
+  return res.json();
+}
+
+// Replay-related types and functions
+export interface ReplayInfo {
+  runId: string;
+  score: number;
+  pubkey: string;
+  discordName: string;
+  timestamp: number;
+}
+
+export interface AvailableReplaysResponse {
+  allTime: ReplayInfo[];
+  thisEpoch: ReplayInfo[];
+}
+
+export interface ReplayData {
+  runId: string;
+  seed: string;
+  inputs: Input[];
+  score: number;
+  pubkey: string;
+  discordName: string;
+  timestamp: number;
+  epochId: number;
+}
+
+export async function getAvailableReplays(): Promise<AvailableReplaysResponse> {
+  const res = await fetch(`${API_BASE}/replays`);
+  if (!res.ok) throw new Error(`Failed to get replays: ${res.status}`);
+  return res.json();
+}
+
+export async function getReplay(runId: string): Promise<ReplayData> {
+  const res = await fetch(`${API_BASE}/replay/${encodeURIComponent(runId)}`);
+  if (!res.ok) throw new Error(`Failed to get replay: ${res.status}`);
   return res.json();
 }

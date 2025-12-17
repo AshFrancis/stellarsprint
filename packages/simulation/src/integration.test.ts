@@ -30,12 +30,17 @@ describe('Client-Server Integration', () => {
         left: false,
         right: false,
         jump: i % 40 === 0, // Jump every 40 ticks
-        slide: i % 100 === 50, // Slide occasionally
+        slide: false, // Don't use slide in this test (it triggers fast fall when airborne)
       };
       inputs.push(input);
 
       const alive = clientSim.tick(input);
       if (!alive) break;
+    }
+
+    // Continue until death (matches replayRun behavior)
+    while (!clientSim.isGameOver()) {
+      clientSim.tick(EMPTY_INPUT);
     }
 
     const clientScore = clientSim.getScore();

@@ -41,6 +41,12 @@ export const DASH_DURATION = 15;                         // ticks (short burst)
 export const DASH_COOLDOWN = 60;                         // ticks before can dash again (0.5 sec at 120 ticks)
 export const DASH_SPEED_BOOST = fixedFromDecimal(8);     // added to current speed during dash
 
+// Slowdown (left arrow) - reduces speed by 1-3 (scaled), then recovers
+export const SLOWDOWN_MIN_REDUCTION = fixedFromDecimal(1);   // speed reduction at base speed (6)
+export const SLOWDOWN_MAX_REDUCTION = fixedFromDecimal(3);   // speed reduction at max speed (12)
+export const SLOWDOWN_DURATION = 45;                         // ticks to stay at reduced speed (~0.375 sec at 120 ticks)
+export const SLOWDOWN_RECOVERY_RATE = fixedFromDecimal(0.025); // how fast speed recovers per tick (more gradual)
+
 // Fast fall (down arrow)
 export const FAST_FALL_GRAVITY = fixedFromDecimal(2.0);  // much stronger gravity when holding down
 export const FAST_FALL_MAX_SPEED = fixedFromDecimal(30); // higher terminal velocity for fast fall

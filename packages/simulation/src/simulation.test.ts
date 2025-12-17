@@ -35,8 +35,8 @@ describe('GameSimulation', () => {
     const sim1 = new GameSimulation({ seed: seed1, tickRate: 60 });
     const sim2 = new GameSimulation({ seed: seed2, tickRate: 60 });
 
-    // Run both for 100 ticks
-    for (let i = 0; i < 100; i++) {
+    // Run both for 600 ticks (long enough to generate random platforms past tutorial)
+    for (let i = 0; i < 600; i++) {
       sim1.tick(EMPTY_INPUT);
       sim2.tick(EMPTY_INPUT);
     }
@@ -45,10 +45,10 @@ describe('GameSimulation', () => {
     const state1 = sim1.getState();
     const state2 = sim2.getState();
 
-    // At least one platform should be different
-    const platformsDiffer = state1.platforms.some((p, i) => {
-      const p2 = state2.platforms[i];
-      return p2 && (p.x !== p2.x || p.width !== p2.width);
+    // At least one platform (after the tutorial platform) should be different
+    const platformsDiffer = state1.platforms.slice(1).some((p, i) => {
+      const p2 = state2.platforms[i + 1];
+      return p2 && (p.x !== p2.x || p.width !== p2.width || p.y !== p2.y);
     });
 
     expect(platformsDiffer).toBe(true);

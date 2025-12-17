@@ -70,6 +70,8 @@ export interface PlayerState {
   dashesRemaining: number; // number of dashes left (resets on landing)
   isSlowingDown: boolean;
   slowdownTicks: number;   // remaining slowdown duration
+  slowdownsRemaining: number; // number of slowdowns left (resets on landing)
+  slowdownTargetSpeed: number; // speed to recover to after slowdown (fixed)
 }
 
 /**
@@ -111,6 +113,7 @@ export interface RunStats {
   jumpCount: number;
   doubleJumpCount: number;
   dashCount: number;
+  slowdownCount: number;
 }
 
 /**

@@ -5,10 +5,21 @@ import {
   getAllPlayerStats,
   getRounds,
   getRoundLeaderboard,
+  getAvailableReplays,
+  getReplay,
   type RoundInfo,
   type LeaderboardEntry,
+  type ReplayInfo,
+  type ReplayData,
 } from './api';
 import { getConnectedPubkey } from './wallet';
+
+// Callback for starting replays (set by main.ts)
+let onStartReplay: ((replayData: ReplayData) => void) | null = null;
+
+export function setReplayCallback(callback: (replayData: ReplayData) => void): void {
+  onStartReplay = callback;
+}
 
 // Modal elements
 let leaderboardModal: HTMLElement | null = null;
@@ -77,6 +88,9 @@ export async function showLeaderboard(): Promise<void> {
 
     // Render entries
     renderLeaderboardEntries(data.entries);
+
+    // Fetch and display top runs with replays
+    await loadTopRuns();
   } catch (err) {
     console.error('Failed to load leaderboard:', err);
     const entriesContainer = document.getElementById('leaderboard-entries');
@@ -182,6 +196,92 @@ function renderLeaderboardEntries(entries: LeaderboardEntry[]): void {
   });
 }
 
+async function loadTopRuns(): Promise<void> {
+  const topRunsSection = document.getElementById('top-runs-section');
+  const topRunsEntries = document.getElementById('top-runs-entries');
+  if (!topRunsEntries || !topRunsSection) return;
+
+  try {
+    const replays = await getAvailableReplays();
+    const allRuns = [...replays.thisEpoch];
+
+    // Remove duplicates (same run might be in both lists)
+    const seenRunIds = new Set<string>();
+    const uniqueRuns = allRuns.filter(run => {
+      if (seenRunIds.has(run.runId)) return false;
+      seenRunIds.add(run.runId);
+      return true;
+    });
+
+    // Sort by score descending
+    uniqueRuns.sort((a, b) => b.score - a.score);
+
+    if (uniqueRuns.length === 0) {
+      topRunsSection.style.display = 'none';
+      return;
+    }
+
+    topRunsSection.style.display = 'block';
+    topRunsEntries.innerHTML = '';
+
+    uniqueRuns.slice(0, 10).forEach((run, index) => {
+      const rank = index + 1;
+      const truncatedAddr = `${run.pubkey.slice(0, 4)}...${run.pubkey.slice(-4)}`;
+      const displayName = run.discordName
+        ? `${run.discordName} (${truncatedAddr})`
+        : truncatedAddr;
+
+      const entryEl = document.createElement('div');
+      entryEl.className = `leaderboard-entry${rank === 1 ? ' leader' : ''}`;
+
+      entryEl.innerHTML = `
+        <span class="rank-col">
+          <span class="rank-badge${rank <= 3 ? ` rank-${rank}` : ''}">${rank}</span>
+        </span>
+        <span class="name-col">${escapeHtml(displayName)}</span>
+        <span class="score-col">${run.score.toLocaleString()}</span>
+        <span class="watch-btn-col">
+          <button class="watch-btn" data-run-id="${run.runId}">Watch</button>
+        </span>
+      `;
+
+      // Add click handler for watch button
+      const watchBtn = entryEl.querySelector('.watch-btn') as HTMLButtonElement;
+      watchBtn?.addEventListener('click', () => handleWatchReplay(run.runId, watchBtn));
+
+      topRunsEntries.appendChild(entryEl);
+    });
+  } catch (err) {
+    console.error('Failed to load top runs:', err);
+    topRunsSection.style.display = 'none';
+  }
+}
+
+async function handleWatchReplay(runId: string, button: HTMLButtonElement): Promise<void> {
+  if (!onStartReplay) {
+    console.error('Replay callback not set');
+    return;
+  }
+
+  // Disable button and show loading
+  button.disabled = true;
+  button.textContent = '...';
+
+  try {
+    const replayData = await getReplay(runId);
+
+    // Hide the leaderboard modal
+    hideLeaderboard();
+
+    // Start the replay
+    onStartReplay(replayData);
+  } catch (err) {
+    console.error('Failed to load replay:', err);
+    button.disabled = false;
+    button.textContent = 'Watch';
+  }
+}
+
 export function hideLeaderboard(): void {
   if (leaderboardModal) leaderboardModal.classList.add('hidden');
   if (countdownInterval) {
@@ -237,7 +337,7 @@ export async function showStats(): Promise<void> {
         const dashesEl = document.getElementById('stat-your-dashes');
         const deathsEl = document.getElementById('stat-your-deaths');
 
-        if (pbEl) pbEl.textContent = playerStats.personalBest.toLocaleString();
+        if (pbEl) pbEl.textContent = playerStats.personalBestThisEpoch.toLocaleString();
         if (runsEl) runsEl.textContent = playerStats.runCount.toLocaleString();
         if (distEl) distEl.textContent = formatDistance(playerStats.totalDistanceMeters);
         if (jumpsEl) jumpsEl.textContent = playerStats.totalJumps.toLocaleString();
@@ -280,7 +380,7 @@ async function loadAllPlayersTable(currentPubkey: string | null): Promise<void> 
         return `
           <tr class="${isCurrentPlayer ? 'current-player' : ''}">
             <td class="player-name" title="${player.pubkey}">${displayName}</td>
-            <td class="num-col best-col">${player.personalBest.toLocaleString()}</td>
+            <td class="num-col best-col">${player.personalBestThisEpoch.toLocaleString()}</td>
             <td class="num-col">${player.runCount.toLocaleString()}</td>
             <td class="num-col">${formatDistance(player.totalDistanceMeters)}</td>
             <td class="num-col">${player.totalJumps.toLocaleString()}</td>
