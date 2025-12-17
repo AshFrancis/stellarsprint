@@ -15,14 +15,22 @@ import {
   getLeader,
   updatePlayerStats,
   getPlayerStats,
-  getPlayerPersonalBest,
+  getPlayerPersonalBestThisEpoch,
+  getPlayerPersonalBestAllTime,
   getAllPlayerStats,
   getGlobalStats,
   getLeaderboard,
+  getTopRunsThisEpoch,
+  getTopRunsAllTime,
   getFunMetrics,
   setCurrentRoundId,
   getCurrentRoundId,
   resetForNewRound,
+  storeReplayIfTopRun,
+  getReplay,
+  getAvailableReplays,
+  decompressInputs,
+  loadFromDatabase,
 } from './store.js';
 import { verifyRun } from './verify.js';
 import { config } from './config.js';
@@ -270,18 +278,20 @@ app.post('/api/run/submit', async (req, res) => {
   // Release active run slot (run is being submitted)
   releaseActiveRun(player_pubkey, run_id);
 
-  // Check if claimed score beats the player's personal best
-  // Skip verification and submission if it doesn't
-  const currentPersonalBest = getPlayerPersonalBest(player_pubkey);
-  if (claimed_score <= currentPersonalBest) {
-    console.log(`[SKIP] Run ${run_id}: claimed score ${claimed_score} <= personal best ${currentPersonalBest}`);
+  // Check if claimed score beats the player's best this epoch
+  // Skip verification and submission if it doesn't (they can't improve their standing)
+  const currentEpochBest = getPlayerPersonalBestThisEpoch(player_pubkey);
+  const currentAllTimeBest = getPlayerPersonalBestAllTime(player_pubkey);
+  if (claimed_score <= currentEpochBest) {
+    console.log(`[SKIP] Run ${run_id}: claimed score ${claimed_score} <= epoch best ${currentEpochBest}`);
     markRunSubmitted(run_id, claimed_score);
     res.json({
       success: true,
       verified_score: claimed_score,
       skipped: true,
-      reason: 'Score does not beat personal best',
-      personal_best: currentPersonalBest,
+      reason: 'Score does not beat epoch best',
+      epoch_best: currentEpochBest,
+      all_time_best: currentAllTimeBest,
     });
     return;
   }
@@ -289,7 +299,7 @@ app.post('/api/run/submit', async (req, res) => {
   // Calculate elapsed time server-side (unfakeable by client)
   const serverElapsedMs = submitTime - storedRun.created_at;
 
-  console.log(`[VERIFY] Run ${run_id}: claimed score ${claimed_score} > PB ${currentPersonalBest}, ${inputs.length} ticks, server elapsed ${serverElapsedMs}ms`);
+  console.log(`[VERIFY] Run ${run_id}: claimed score ${claimed_score} > epoch best ${currentEpochBest}, ${inputs.length} ticks, server elapsed ${serverElapsedMs}ms`);
 
   // Verify by replay (includes timing validation using server-side elapsed time)
   const result = verifyRun(storedRun.seed, inputs, claimed_score, serverElapsedMs);
@@ -306,42 +316,68 @@ app.post('/api/run/submit', async (req, res) => {
   // Mark as submitted with stats
   markRunSubmitted(run_id, result.replayed_score, result.stats);
 
-  // Update player stats and check for personal best
-  let isNewPersonalBest = false;
-  let previousBest = 0;
+  // Update player stats and check for personal bests (epoch and all-time)
+  let isNewEpochBest = false;
+  let isNewAllTimeBest = false;
+  let previousEpochBest = 0;
+  let previousAllTimeBest = 0;
   if (result.stats) {
     const statsResult = updatePlayerStats(
       player_pubkey,
       storedRun.discord_name,
       result.replayed_score,
-      result.stats
+      result.stats,
+      run_id
     );
-    isNewPersonalBest = statsResult.isNewPersonalBest;
-    previousBest = statsResult.previousBest;
+    isNewEpochBest = statsResult.isNewEpochBest;
+    isNewAllTimeBest = statsResult.isNewAllTimeBest;
+    previousEpochBest = statsResult.previousEpochBest;
+    previousAllTimeBest = statsResult.previousAllTimeBest;
   }
 
   // Update legacy leaderboard
   const isNewLeader = updateLeader(player_pubkey, result.replayed_score);
 
+  // Store replay if this run qualifies for top 10
+  storeReplayIfTopRun(
+    run_id,
+    storedRun.seed,
+    inputs,
+    result.replayed_score,
+    player_pubkey,
+    storedRun.discord_name
+  );
+
   console.log(
     `[ACCEPT] Run ${run_id}: verified score ${result.replayed_score}` +
       `${isNewLeader ? ' (NEW LEADER!)' : ''}` +
-      `${isNewPersonalBest ? ` (NEW PB! was ${previousBest})` : ''}`
+      `${isNewEpochBest ? ` (NEW EPOCH BEST! was ${previousEpochBest})` : ''}` +
+      `${isNewAllTimeBest ? ` (NEW ALL-TIME BEST! was ${previousAllTimeBest})` : ''}`
   );
 
-  // Submit to Soroban contract if enabled and is new personal best
+  // Submit to Soroban contract if enabled and is new epoch best
+  // We submit on epoch best (not all-time) because each epoch has its own prize
   let chainSubmitted = false;
   let chainTxHash: string | undefined;
-  let payoutTriggered = false;
+  let epochTransitioned = false;
+  let newRoundId: number | undefined;
 
-  if (isNewPersonalBest) {
-    const chainResult = await handleChainSubmission(player_pubkey, result.replayed_score, isNewPersonalBest);
+  if (isNewEpochBest) {
+    const chainResult = await handleChainSubmission(player_pubkey, result.replayed_score, isNewEpochBest);
     chainSubmitted = chainResult.submitted;
     chainTxHash = chainResult.txHash;
-    payoutTriggered = chainResult.payoutTriggered || false;
+    epochTransitioned = chainResult.epochTransitioned || false;
+    newRoundId = chainResult.newRoundId;
 
     if (chainSubmitted) {
-      console.log(`[CHAIN] Score submitted on-chain: ${chainTxHash}${payoutTriggered ? ' (payout triggered)' : ''}`);
+      console.log(`[CHAIN] Score submitted on-chain: ${chainTxHash}${epochTransitioned ? ` (epoch transitioned to ${newRoundId})` : ''}`);
+    }
+
+    // If epoch transitioned, reset local stats and update round ID
+    if (epochTransitioned && newRoundId) {
+      console.log(`[EPOCH] New epoch ${newRoundId} started, resetting local stats`);
+      setCurrentRoundId(newRoundId);
+      resetForNewRound();
     }
   }
 
@@ -349,12 +385,15 @@ app.post('/api/run/submit', async (req, res) => {
     success: true,
     verified_score: result.replayed_score,
     is_new_leader: isNewLeader,
-    is_new_personal_best: isNewPersonalBest,
-    previous_best: previousBest,
+    is_new_epoch_best: isNewEpochBest,
+    is_new_all_time_best: isNewAllTimeBest,
+    previous_epoch_best: previousEpochBest,
+    previous_all_time_best: previousAllTimeBest,
     stats: result.stats,
     chain_submitted: chainSubmitted,
     chain_tx_hash: chainTxHash,
-    payout_triggered: payoutTriggered,
+    epoch_transitioned: epochTransitioned,
+    new_round_id: newRoundId,
   });
 });
 
@@ -370,13 +409,25 @@ app.get('/api/leaderboard', async (req, res) => {
   const limit = Math.min(parseInt(req.query.limit as string) || 10, 100);
   const entries = getLeaderboard(limit);
 
-  // Get real prize pool from contract if enabled
+  // Get real prize pool and epoch info from contract if enabled
   const prizePool = await getPrizePoolBalance();
+  const relayer = getRelayer();
+  let epochEndTime = config.competitionEnd;
+  let roundId = getCurrentRoundId();
+
+  if (relayer) {
+    const state = await relayer.getState();
+    if (state) {
+      epochEndTime = new Date(state.endTime * 1000).toISOString();
+      roundId = state.roundId;
+    }
+  }
 
   res.json({
     entries,
     prize_pool: prizePool,
-    competition_end: config.competitionEnd,
+    competition_end: epochEndTime,
+    round_id: roundId,
   });
 });
 
@@ -410,8 +461,23 @@ app.get('/api/stats/player/:pubkey', (req, res) => {
   const { pubkey } = req.params;
   const stats = getPlayerStats(pubkey);
 
+  // Return default stats for new players instead of 404
   if (!stats) {
-    res.status(404).json({ error: 'Player not found' });
+    res.json({
+      pubkey,
+      discordName: '',
+      personalBestAllTime: 0,
+      personalBestThisEpoch: 0,
+      totalDeaths: 0,
+      totalDistanceMeters: 0,
+      totalJumps: 0,
+      totalDashes: 0,
+      totalDoubleJumps: 0,
+      runCount: 0,
+      realRunCount: 0,
+      lastPlayedAt: null,
+      createdAt: null,
+    });
     return;
   }
 
@@ -424,6 +490,37 @@ app.get('/api/stats/player/:pubkey', (req, res) => {
 app.get('/api/stats/players', (_req, res) => {
   const allStats = getAllPlayerStats();
   res.json(allStats);
+});
+
+/**
+ * Get top runs this epoch (can have multiple per player)
+ */
+app.get('/api/top-runs/epoch', (_req, res) => {
+  if (!checkGlobalRateLimit()) {
+    res.status(503).json({ error: 'Server busy. Please try again.' });
+    return;
+  }
+
+  const limit = Math.min(parseInt(_req.query.limit as string) || 10, 100);
+  const entries = getTopRunsThisEpoch(limit);
+  res.json({
+    entries,
+    round_id: getCurrentRoundId(),
+  });
+});
+
+/**
+ * Get top runs all time (can have multiple per player)
+ */
+app.get('/api/top-runs/all-time', (_req, res) => {
+  if (!checkGlobalRateLimit()) {
+    res.status(503).json({ error: 'Server busy. Please try again.' });
+    return;
+  }
+
+  const limit = Math.min(parseInt(_req.query.limit as string) || 10, 100);
+  const entries = getTopRunsAllTime(limit);
+  res.json({ entries });
 });
 
 /**
@@ -542,6 +639,54 @@ app.get('/api/rounds/:roundId/leaderboard', async (req, res) => {
 });
 
 /**
+ * Get available replays (top runs with replay data)
+ */
+app.get('/api/replays', (_req, res) => {
+  if (!checkGlobalRateLimit()) {
+    res.status(503).json({ error: 'Server busy. Please try again.' });
+    return;
+  }
+
+  const available = getAvailableReplays();
+  res.json(available);
+});
+
+/**
+ * Get replay data for a specific run
+ */
+app.get('/api/replay/:runId', (req, res) => {
+  if (!checkGlobalRateLimit()) {
+    res.status(503).json({ error: 'Server busy. Please try again.' });
+    return;
+  }
+
+  const { runId } = req.params;
+  const replay = getReplay(runId);
+
+  if (!replay) {
+    res.status(404).json({ error: 'Replay not found' });
+    return;
+  }
+
+  // Decompress inputs for the client
+  // Calculate input count from compressed data (each byte = 2 inputs)
+  const compressedBytes = Buffer.from(replay.inputs, 'base64');
+  const inputCount = compressedBytes.length * 2;
+  const inputs = decompressInputs(replay.inputs, inputCount);
+
+  res.json({
+    runId: replay.runId,
+    seed: replay.seed,
+    inputs,
+    score: replay.score,
+    pubkey: replay.pubkey,
+    discordName: replay.discordName,
+    timestamp: replay.timestamp,
+    epochId: replay.epochId,
+  });
+});
+
+/**
  * Health check
  */
 app.get('/api/health', (_req, res) => {
@@ -582,6 +727,10 @@ async function syncRoundFromContract(): Promise<void> {
 
 app.listen(PORT, async () => {
   console.log(`Santa's Stellar Sprint backend running on port ${PORT}`);
+
+  // Load persisted data from SQLite
+  loadFromDatabase();
+
   console.log(`Competition ends: ${config.competitionEnd}`);
   console.log(`Prize pool: ${config.prizePool}`);
   console.log(`Chain submission: ${config.soroban.enabled ? 'ENABLED' : 'DISABLED'}`);
