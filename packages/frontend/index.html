@@ -1,0 +1,1007 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Santa's Stellar Sprint</title>
+
+    <!-- Favicon -->
+    <link rel="icon" type="image/png" href="/favicon.png" />
+
+    <!-- Open Graph / Social Media -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Santa's Stellar Sprint" />
+    <meta property="og:description" content="Help Santa dash through the snow in this endless runner game! Compete for XLM prizes on Stellar blockchain." />
+    <meta property="og:image" content="/opengraph.png" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Santa's Stellar Sprint" />
+    <meta name="twitter:description" content="Help Santa dash through the snow in this endless runner game! Compete for XLM prizes on Stellar blockchain." />
+    <meta name="twitter:image" content="/opengraph.png" />
+    <meta name="description" content="Help Santa dash through the snow in this endless runner game! Compete for XLM prizes on Stellar blockchain." />
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      html, body {
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #1a1a2e;
+        font-family: 'Courier New', monospace;
+        color: #eee;
+      }
+      #game-container {
+        width: 100%;
+        height: 100%;
+      }
+      .ui-overlay {
+        position: fixed;
+        top: 12px;
+        left: 12px;
+        z-index: 100;
+        display: flex;
+        align-items: center;
+        gap: 15px;
+      }
+      .game-logo {
+        height: 50px;
+        width: auto;
+        cursor: pointer;
+        transition: transform 0.2s ease;
+      }
+      .game-logo:hover {
+        transform: scale(1.05);
+      }
+      .nav-links {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .nav-btn {
+        background: rgba(0, 0, 0, 0.6);
+        color: #fff;
+        border: 2px solid rgba(255, 204, 0, 0.5);
+        padding: 8px 16px;
+        font-size: 14px;
+        cursor: pointer;
+        border-radius: 6px;
+        font-family: inherit;
+        font-weight: bold;
+        transition: all 0.15s ease;
+      }
+      .nav-btn:hover {
+        background: rgba(0, 0, 0, 0.8);
+        border-color: #ffcc00;
+        color: #ffcc00;
+      }
+      .wallet-nav-btn {
+        background: rgba(196, 30, 58, 0.8);
+        border-color: rgba(255, 255, 255, 0.3);
+      }
+      .wallet-nav-btn:hover {
+        background: rgba(196, 30, 58, 1);
+        border-color: #fff;
+        color: #fff;
+      }
+      .wallet-nav-btn.connected {
+        background: rgba(42, 122, 42, 0.8);
+      }
+      .wallet-nav-btn.connected:hover {
+        background: rgba(42, 122, 42, 1);
+      }
+      .wallet-btn {
+        background: #c41e3a;
+        color: white;
+        border: none;
+        padding: 12px 24px;
+        font-size: 16px;
+        cursor: pointer;
+        border-radius: 4px;
+        font-family: inherit;
+      }
+      .wallet-btn:hover {
+        background: #a01830;
+      }
+      .wallet-btn:disabled {
+        background: #666;
+        cursor: not-allowed;
+      }
+      .score-display {
+        position: fixed;
+        top: 8px;
+        right: 20px;
+        font-size: 20px;
+        color: #ffd700;
+        text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+        z-index: 100;
+      }
+      .status {
+        margin-top: 10px;
+        font-size: 14px;
+        color: #888;
+      }
+      .wallet-status-small {
+        position: fixed;
+        top: 68px;
+        left: 12px;
+        font-size: 11px;
+        color: #888;
+        z-index: 100;
+      }
+      .debug-panel {
+        position: fixed;
+        bottom: 20px;
+        left: 20px;
+        background: rgba(0, 0, 0, 0.7);
+        padding: 10px 15px;
+        border-radius: 4px;
+        font-size: 12px;
+        color: #0f0;
+        z-index: 100;
+        font-family: 'Courier New', monospace;
+        line-height: 1.5;
+      }
+      .start-overlay {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: #000;
+        z-index: 500;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: flex-start;
+        padding-top: 30px;
+        gap: 15px;
+      }
+      .start-overlay.hidden {
+        display: none;
+      }
+      .wallet-status-start {
+        font-size: 14px;
+        color: #4a4;
+      }
+      .step-indicator {
+        font-size: 14px;
+        color: #888;
+        margin-bottom: 5px;
+      }
+
+      /* Secondary buttons row */
+      .start-buttons-row {
+        display: flex;
+        gap: 10px;
+        margin-top: 15px;
+      }
+
+      /* Modal styles - Christmas skeuomorphic */
+      .modal {
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        background: rgba(0, 0, 0, 0.9);
+        z-index: 600;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .modal.hidden {
+        display: none;
+      }
+      .modal-content {
+        background: linear-gradient(180deg, #1a2a1a 0%, #0d1a0d 100%);
+        border: 4px solid #8b4513;
+        border-radius: 16px;
+        padding: 25px 30px;
+        max-width: 700px;
+        width: 95%;
+        max-height: 85vh;
+        overflow-y: auto;
+        box-shadow:
+          0 0 0 3px #ffcc00,
+          0 8px 32px rgba(0,0,0,0.6),
+          inset 0 1px 0 rgba(255,255,255,0.1),
+          inset 0 -2px 10px rgba(0,0,0,0.3);
+        position: relative;
+      }
+      .modal-content::before {
+        content: '❄';
+        position: absolute;
+        top: -15px;
+        left: 50%;
+        transform: translateX(-50%);
+        font-size: 30px;
+        text-shadow: 0 2px 4px rgba(0,0,0,0.5);
+      }
+      .modal-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 20px;
+        border-bottom: 3px solid #2d5a2d;
+        padding-bottom: 15px;
+      }
+      .modal-header h2 {
+        color: #ffcc00;
+        font-size: 28px;
+        margin: 0;
+        text-shadow: 0 2px 4px rgba(0,0,0,0.5), 0 0 20px rgba(255,204,0,0.3);
+        font-weight: bold;
+      }
+      .modal-close {
+        background: linear-gradient(180deg, #cc3333 0%, #991111 100%);
+        border: 2px solid #ffcc00;
+        color: #fff;
+        font-size: 20px;
+        cursor: pointer;
+        padding: 5px 12px;
+        line-height: 1;
+        border-radius: 8px;
+        box-shadow:
+          0 3px 0 #660000,
+          0 4px 8px rgba(0,0,0,0.3);
+        transition: all 0.1s ease;
+      }
+      .modal-close:hover {
+        background: linear-gradient(180deg, #dd4444 0%, #aa2222 100%);
+        transform: translateY(-1px);
+      }
+      .modal-close:active {
+        transform: translateY(2px);
+        box-shadow: 0 1px 0 #660000;
+      }
+
+      /* Christmas scrollbar for modals */
+      .modal-content::-webkit-scrollbar {
+        width: 14px;
+      }
+      .modal-content::-webkit-scrollbar-track {
+        background: linear-gradient(180deg, #1a3d1a 0%, #0d260d 100%);
+        border-radius: 7px;
+        border: 2px solid #2d5a2d;
+      }
+      .modal-content::-webkit-scrollbar-thumb {
+        background: linear-gradient(180deg, #cc3333 0%, #8b0000 100%);
+        border-radius: 7px;
+        border: 2px solid #ffcc00;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.3);
+      }
+      .modal-content::-webkit-scrollbar-thumb:hover {
+        background: linear-gradient(180deg, #dd4444 0%, #aa1111 100%);
+      }
+      /* Firefox scrollbar */
+      .modal-content {
+        scrollbar-width: thin;
+        scrollbar-color: #cc3333 #1a3d1a;
+      }
+
+      /* Prize and countdown banners - Christmas ribbon style */
+      .prize-banner, .countdown-banner {
+        background: linear-gradient(180deg, #8b0000 0%, #5c0000 100%);
+        border: 3px solid #ffcc00;
+        border-radius: 10px;
+        padding: 12px 18px;
+        margin-bottom: 12px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        box-shadow:
+          0 4px 0 #3a0000,
+          0 6px 12px rgba(0,0,0,0.4),
+          inset 0 1px 0 rgba(255,255,255,0.2);
+      }
+      .prize-banner::before {
+        content: '🎁';
+        font-size: 20px;
+        margin-right: 10px;
+      }
+      .countdown-banner::before {
+        content: '⏰';
+        font-size: 20px;
+        margin-right: 10px;
+      }
+      .prize-label, .countdown-label {
+        color: #fff;
+        font-weight: bold;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+      }
+      .prize-amount {
+        color: #ffdd00;
+        font-size: 22px;
+        font-weight: bold;
+        text-shadow: 0 2px 4px rgba(0,0,0,0.5), 0 0 10px rgba(255,221,0,0.3);
+      }
+      .countdown-time {
+        color: #90ee90;
+        font-size: 20px;
+        font-family: 'Courier New', monospace;
+        font-weight: bold;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+      }
+
+      /* Round selector - Christmas style */
+      .round-selector-container {
+        margin-bottom: 12px;
+        text-align: center;
+      }
+      .round-selector-container select {
+        background: linear-gradient(180deg, #2d5a2d 0%, #1a3d1a 100%);
+        border: 2px solid #ffcc00;
+        border-radius: 8px;
+        color: #ffcc00;
+        font-size: 14px;
+        font-family: inherit;
+        font-weight: bold;
+        padding: 8px 16px;
+        cursor: pointer;
+        box-shadow: 0 3px 0 #0d3d0d, 0 4px 8px rgba(0,0,0,0.3);
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+      }
+      .round-selector-container select:hover {
+        background: linear-gradient(180deg, #3d7a3d 0%, #2a5a2a 100%);
+      }
+      .round-selector-container select:focus {
+        outline: none;
+        box-shadow: 0 3px 0 #0d3d0d, 0 0 10px rgba(255,204,0,0.4);
+      }
+      .round-selector-container select option {
+        background: #1a3d1a;
+        color: #fff;
+      }
+
+      /* Leaderboard table - Christmas style */
+      .leaderboard-table {
+        margin-top: 15px;
+        background: rgba(0,0,0,0.3);
+        border-radius: 10px;
+        overflow: hidden;
+        border: 2px solid #2d5a2d;
+      }
+      .leaderboard-header {
+        display: flex;
+        padding: 12px 15px;
+        background: linear-gradient(180deg, #2d5a2d 0%, #1a3d1a 100%);
+        font-weight: bold;
+        color: #ffcc00;
+        font-size: 12px;
+        text-transform: uppercase;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+      }
+      .leaderboard-entries {
+        max-height: 400px;
+        overflow-y: auto;
+      }
+      .leaderboard-entry {
+        display: flex;
+        padding: 14px 15px;
+        border-bottom: 1px solid #2d5a2d;
+        align-items: center;
+        transition: background 0.15s ease;
+      }
+      .leaderboard-entry:hover {
+        background: rgba(255, 204, 0, 0.1);
+      }
+      .leaderboard-entry.leader {
+        background: linear-gradient(90deg, rgba(255, 215, 0, 0.2) 0%, transparent 100%);
+        border-left: 4px solid #ffd700;
+      }
+      .rank-col { width: 55px; text-align: center; }
+      .name-col { flex: 1; overflow: hidden; text-overflow: ellipsis; color: #fff; }
+      .score-col { width: 100px; text-align: right; color: #ffd700; font-weight: bold; font-size: 16px; }
+      .rank-badge {
+        display: inline-block;
+        width: 32px;
+        height: 32px;
+        line-height: 32px;
+        border-radius: 50%;
+        text-align: center;
+        font-weight: bold;
+        font-size: 14px;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.3);
+      }
+      .rank-1 {
+        background: linear-gradient(180deg, #ffd700 0%, #daa520 100%);
+        color: #000;
+        box-shadow: 0 2px 4px rgba(0,0,0,0.3), 0 0 10px rgba(255,215,0,0.5);
+      }
+      .rank-2 {
+        background: linear-gradient(180deg, #e0e0e0 0%, #a0a0a0 100%);
+        color: #000;
+      }
+      .rank-3 {
+        background: linear-gradient(180deg, #cd7f32 0%, #8b5a2b 100%);
+        color: #fff;
+      }
+
+      /* Stats styles - Christmas ornament style */
+      .stats-section {
+        margin-bottom: 25px;
+      }
+      .stats-section h3 {
+        color: #ffcc00;
+        font-size: 18px;
+        margin-bottom: 15px;
+        border-bottom: 2px solid #2d5a2d;
+        padding-bottom: 8px;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .stats-section h3::before {
+        content: '🎄';
+        font-size: 16px;
+      }
+      .stats-grid {
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 12px;
+      }
+      .stat-item {
+        text-align: center;
+        padding: 18px 12px;
+        background: linear-gradient(180deg, rgba(45,90,45,0.4) 0%, rgba(26,61,26,0.4) 100%);
+        border-radius: 12px;
+        border: 2px solid #2d5a2d;
+        box-shadow: inset 0 1px 0 rgba(255,255,255,0.1), 0 2px 4px rgba(0,0,0,0.2);
+      }
+      .stat-value {
+        display: block;
+        font-size: 26px;
+        font-weight: bold;
+        color: #ffdd00;
+        margin-bottom: 6px;
+        text-shadow: 0 2px 4px rgba(0,0,0,0.4);
+      }
+      .stat-label {
+        font-size: 11px;
+        color: #90ee90;
+        text-transform: uppercase;
+        font-weight: bold;
+      }
+
+      /* Fun metrics - festive ribbon style */
+      .fun-metrics .fun-stat {
+        padding: 18px;
+        background: linear-gradient(180deg, #8b0000 0%, #5c0000 100%);
+        border-radius: 12px;
+        margin-bottom: 12px;
+        text-align: center;
+        border: 2px solid #ffcc00;
+        box-shadow: 0 3px 0 #3a0000, 0 5px 10px rgba(0,0,0,0.3);
+      }
+      .fun-title {
+        display: block;
+        font-size: 14px;
+        color: #ffcc00;
+        margin-bottom: 8px;
+        font-weight: bold;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+      }
+      .fun-value {
+        display: block;
+        font-size: 22px;
+        color: #fff;
+        font-weight: bold;
+        text-shadow: 0 1px 3px rgba(0,0,0,0.5);
+      }
+      .fun-subtitle {
+        display: block;
+        font-size: 11px;
+        color: #ffaaaa;
+        margin-top: 5px;
+      }
+
+      /* Players table - Christmas style */
+      .players-table-container {
+        margin-top: 10px;
+        border-radius: 10px;
+        border: 2px solid #2d5a2d;
+        background: rgba(0,0,0,0.3);
+      }
+      .players-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+      }
+      .players-table th {
+        background: linear-gradient(180deg, #2d5a2d 0%, #1a3d1a 100%);
+        color: #ffcc00;
+        font-weight: bold;
+        text-transform: uppercase;
+        padding: 10px 8px;
+        text-align: left;
+        position: sticky;
+        top: 0;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+      }
+      .players-table td {
+        padding: 10px 8px;
+        border-bottom: 1px solid #2d5a2d;
+        color: #ddd;
+      }
+      .players-table tr:hover {
+        background: rgba(255, 204, 0, 0.1);
+      }
+      .players-table tr.current-player {
+        background: rgba(144, 238, 144, 0.2);
+      }
+      .players-table .player-name {
+        max-width: 150px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: #fff;
+      }
+      .players-table .num-col {
+        text-align: right;
+        color: #aaa;
+      }
+      .players-table .best-col {
+        color: #ffdd00;
+        font-weight: bold;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.3);
+      }
+
+      /* Logo */
+      .start-logo {
+        max-width: 500px;
+        width: 90%;
+        height: auto;
+        margin-bottom: 10px;
+        position: relative;
+        z-index: 10;
+      }
+
+      /* Full page snowflakes */
+      .snowflakes-bg {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        overflow: hidden;
+        z-index: 15;
+      }
+      .snowflake {
+        position: absolute;
+        top: -20px;
+        color: #fff;
+        opacity: 0.7;
+        animation: snowfall linear infinite;
+        text-shadow: 0 0 3px rgba(255,255,255,0.5);
+      }
+      @keyframes snowfall {
+        0% { transform: translateY(0) rotate(0deg); }
+        100% { transform: translateY(100vh) rotate(360deg); }
+      }
+
+      /* Snowy scene at bottom */
+      .snow-scene {
+        position: absolute;
+        bottom: 0;
+        left: 0;
+        width: 100%;
+        height: 140px;
+        overflow: hidden;
+        pointer-events: none;
+        z-index: 5;
+      }
+      .snow-ground {
+        position: absolute;
+        bottom: 0;
+        left: 0;
+        width: 100%;
+        height: 120px;
+        background: linear-gradient(to bottom, transparent 0%, rgba(255,255,255,0.3) 20%, rgba(255,255,255,0.7) 40%, #fff 60%, #fff 100%);
+      }
+      .snow-hills {
+        position: absolute;
+        bottom: 25px;
+        left: 0;
+        width: 100%;
+        height: 60px;
+      }
+      .snow-hill {
+        position: absolute;
+        bottom: 0;
+        background: radial-gradient(ellipse at bottom, #fff 0%, #fff 40%, #f8fcff 60%, transparent 75%);
+        border-radius: 50%;
+      }
+      .snow-hill:nth-child(1) { left: -2%; width: 280px; height: 75px; }
+      .snow-hill:nth-child(2) { left: 15%; width: 200px; height: 55px; }
+      .snow-hill:nth-child(3) { left: 32%; width: 260px; height: 70px; }
+      .snow-hill:nth-child(4) { left: 50%; width: 220px; height: 60px; }
+      .snow-hill:nth-child(5) { left: 68%; width: 270px; height: 72px; }
+      .snow-hill:nth-child(6) { left: 85%; width: 240px; height: 65px; }
+
+      /* Animated Santa - matches game: 10 frames, 32x32, scale 3 = 96px */
+      .running-santa {
+        position: absolute;
+        bottom: 45px;
+        width: 96px;
+        height: 96px;
+        background-image: url('/WalkingSackSanta-Sheet.png');
+        background-size: 960px 96px; /* 10 frames * 96px */
+        image-rendering: pixelated;
+        image-rendering: crisp-edges;
+        animation: santa-run 10s linear infinite, santa-walk 0.833s steps(10) infinite;
+        z-index: 10;
+      }
+      @keyframes santa-run {
+        0% { left: -96px; transform: scaleX(1); }
+        48% { left: calc(100% + 10px); transform: scaleX(1); }
+        50% { left: calc(100% + 10px); transform: scaleX(-1); }
+        98% { left: -96px; transform: scaleX(-1); }
+        100% { left: -96px; transform: scaleX(1); }
+      }
+      @keyframes santa-walk {
+        from { background-position-x: 0; }
+        to { background-position-x: -960px; }
+      }
+
+      /* Skeuomorphic Christmas Buttons */
+      .start-btn {
+        background: linear-gradient(180deg, #ff4d4d 0%, #cc0000 50%, #990000 100%);
+        color: white;
+        border: none;
+        padding: 18px 45px;
+        font-size: 22px;
+        cursor: pointer;
+        border-radius: 12px;
+        font-family: inherit;
+        font-weight: bold;
+        text-shadow: 0 2px 4px rgba(0,0,0,0.5);
+        box-shadow:
+          0 6px 0 #660000,
+          0 8px 15px rgba(0,0,0,0.4),
+          inset 0 2px 0 rgba(255,255,255,0.3),
+          inset 0 -2px 5px rgba(0,0,0,0.2);
+        border: 3px solid #ffcc00;
+        position: relative;
+        transition: all 0.1s ease;
+        margin-top: 10px;
+      }
+      .start-btn:hover:not(:disabled) {
+        background: linear-gradient(180deg, #ff6666 0%, #dd2222 50%, #aa1111 100%);
+        transform: translateY(-2px);
+        box-shadow:
+          0 8px 0 #660000,
+          0 12px 20px rgba(0,0,0,0.4),
+          inset 0 2px 0 rgba(255,255,255,0.3),
+          inset 0 -2px 5px rgba(0,0,0,0.2);
+      }
+      .start-btn:active:not(:disabled) {
+        transform: translateY(4px);
+        box-shadow:
+          0 2px 0 #660000,
+          0 4px 8px rgba(0,0,0,0.4),
+          inset 0 2px 0 rgba(255,255,255,0.2),
+          inset 0 -2px 5px rgba(0,0,0,0.3);
+      }
+      .start-btn:disabled {
+        background: linear-gradient(180deg, #888 0%, #666 50%, #444 100%);
+        border-color: #555;
+        box-shadow:
+          0 4px 0 #333,
+          0 6px 10px rgba(0,0,0,0.3),
+          inset 0 1px 0 rgba(255,255,255,0.1);
+        cursor: not-allowed;
+        color: #aaa;
+      }
+      /* Add decorative holly to play button */
+      .start-btn.play-btn::before {
+        content: '🎄';
+        position: absolute;
+        left: 12px;
+        top: 50%;
+        transform: translateY(-50%);
+        font-size: 18px;
+      }
+      .start-btn.play-btn::after {
+        content: '🎄';
+        position: absolute;
+        right: 12px;
+        top: 50%;
+        transform: translateY(-50%);
+        font-size: 18px;
+      }
+
+      /* Secondary buttons - skeuomorphic green */
+      .secondary-btn {
+        background: linear-gradient(180deg, #4a9e4a 0%, #2d7a2d 50%, #1a5c1a 100%);
+        color: white;
+        border: 2px solid #ffcc00;
+        padding: 12px 24px;
+        font-size: 15px;
+        cursor: pointer;
+        border-radius: 10px;
+        font-family: inherit;
+        font-weight: bold;
+        text-shadow: 0 1px 3px rgba(0,0,0,0.5);
+        box-shadow:
+          0 4px 0 #0d3d0d,
+          0 6px 12px rgba(0,0,0,0.3),
+          inset 0 1px 0 rgba(255,255,255,0.3),
+          inset 0 -2px 4px rgba(0,0,0,0.2);
+        flex: 1;
+        transition: all 0.1s ease;
+      }
+      .secondary-btn:hover {
+        background: linear-gradient(180deg, #5cb85c 0%, #3d8b3d 50%, #2a6e2a 100%);
+        transform: translateY(-2px);
+        box-shadow:
+          0 6px 0 #0d3d0d,
+          0 10px 15px rgba(0,0,0,0.3),
+          inset 0 1px 0 rgba(255,255,255,0.3),
+          inset 0 -2px 4px rgba(0,0,0,0.2);
+      }
+      .secondary-btn:active {
+        transform: translateY(3px);
+        box-shadow:
+          0 1px 0 #0d3d0d,
+          0 3px 6px rgba(0,0,0,0.3),
+          inset 0 1px 0 rgba(255,255,255,0.2),
+          inset 0 -2px 4px rgba(0,0,0,0.3);
+      }
+
+      /* Form container with frosted glass effect */
+      .start-form {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 15px;
+        background: rgba(20, 40, 60, 0.85);
+        padding: 30px 40px;
+        border-radius: 16px;
+        border: 3px solid rgba(255, 204, 0, 0.5);
+        box-shadow:
+          0 8px 32px rgba(0,0,0,0.4),
+          inset 0 1px 0 rgba(255,255,255,0.1);
+        backdrop-filter: blur(10px);
+        position: relative;
+        z-index: 10;
+      }
+
+      /* Input styling to match */
+      .start-form input {
+        padding: 12px 18px;
+        font-size: 16px;
+        border: 3px solid #2a5a8a;
+        border-radius: 8px;
+        background: linear-gradient(180deg, #1a2a3a 0%, #0d1a2a 100%);
+        color: #fff;
+        width: 260px;
+        font-family: inherit;
+        box-shadow:
+          inset 0 3px 6px rgba(0,0,0,0.4),
+          0 1px 0 rgba(255,255,255,0.1);
+      }
+      .start-form input:focus {
+        outline: none;
+        border-color: #ffcc00;
+        box-shadow:
+          inset 0 3px 6px rgba(0,0,0,0.4),
+          0 0 10px rgba(255,204,0,0.3);
+      }
+      .start-form input:disabled {
+        background: linear-gradient(180deg, #2a2a2a 0%, #1a1a1a 100%);
+        border-color: #444;
+        color: #666;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Start Screen Overlay (hidden by default - game starts directly) -->
+    <div id="start-overlay" class="start-overlay hidden">
+      <!-- Full page snowflakes -->
+      <div class="snowflakes-bg" id="snowflakes-bg"></div>
+
+      <img src="/logo.png" alt="Santa's Stellar Sprint" class="start-logo" />
+      <div class="start-form">
+        <div class="step-indicator">Step 1: Connect your Stellar wallet</div>
+        <button id="start-wallet-btn" class="start-btn">Connect Wallet</button>
+        <div id="start-wallet-status" class="wallet-status-start"></div>
+
+        <div class="step-indicator" style="margin-top: 20px;">Step 2: Enter your Discord username</div>
+        <input type="text" id="discord-input" placeholder="e.g. santa_lover#1234" disabled />
+
+        <button id="play-btn" class="start-btn play-btn" disabled>Play!</button>
+
+        <div class="start-buttons-row">
+          <button id="leaderboard-btn-overlay" class="secondary-btn">Leaderboard</button>
+          <button id="stats-btn-overlay" class="secondary-btn">Stats</button>
+        </div>
+      </div>
+
+      <!-- Snowy scene with running Santa -->
+      <div class="snow-scene">
+        <div class="snow-hills">
+          <div class="snow-hill"></div>
+          <div class="snow-hill"></div>
+          <div class="snow-hill"></div>
+          <div class="snow-hill"></div>
+          <div class="snow-hill"></div>
+          <div class="snow-hill"></div>
+        </div>
+        <div class="running-santa"></div>
+        <div class="snow-ground"></div>
+      </div>
+    </div>
+
+    <!-- Leaderboard Modal -->
+    <div id="leaderboard-modal" class="modal hidden">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h2>Leaderboard</h2>
+          <button class="modal-close" id="leaderboard-close">&times;</button>
+        </div>
+
+        <div id="round-selector-container" class="round-selector-container" style="display: none;">
+          <!-- Round selector populated by JS -->
+        </div>
+
+        <div class="prize-banner">
+          <span class="prize-label">Prize Pool:</span>
+          <span id="prize-pool" class="prize-amount">Loading...</span>
+        </div>
+
+        <div class="countdown-banner">
+          <span class="countdown-label">Competition ends in:</span>
+          <span id="countdown-timer" class="countdown-time">--:--:--</span>
+        </div>
+
+        <div class="leaderboard-table">
+          <div class="leaderboard-header">
+            <span class="rank-col">Rank</span>
+            <span class="name-col">Player</span>
+            <span class="score-col">Score</span>
+          </div>
+          <div id="leaderboard-entries" class="leaderboard-entries">
+            <!-- Dynamically populated -->
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Stats Modal -->
+    <div id="stats-modal" class="modal hidden">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h2>Statistics</h2>
+          <button class="modal-close" id="stats-close">&times;</button>
+        </div>
+
+        <div class="stats-section">
+          <h3>Global Stats</h3>
+          <div class="stats-grid">
+            <div class="stat-item">
+              <span class="stat-value" id="stat-total-players">--</span>
+              <span class="stat-label">Total Players</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-total-distance">--</span>
+              <span class="stat-label">Total Distance</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-total-deaths">--</span>
+              <span class="stat-label">Total Deaths</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="stats-section" id="player-stats-section" style="display:none;">
+          <h3>Your Stats</h3>
+          <div class="stats-grid">
+            <div class="stat-item">
+              <span class="stat-value" id="stat-personal-best">--</span>
+              <span class="stat-label">Personal Best</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-your-runs">--</span>
+              <span class="stat-label">Total Runs</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-your-distance">--</span>
+              <span class="stat-label">Your Distance</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-your-jumps">--</span>
+              <span class="stat-label">Total Jumps</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-your-dashes">--</span>
+              <span class="stat-label">Total Dashes</span>
+            </div>
+            <div class="stat-item">
+              <span class="stat-value" id="stat-your-deaths">--</span>
+              <span class="stat-label">Your Deaths</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="stats-section fun-metrics">
+          <h3>Hall of Fame</h3>
+          <div class="fun-stat">
+            <span class="fun-title">Most Dedicated Player</span>
+            <span class="fun-value" id="stat-most-dedicated">--</span>
+            <span class="fun-subtitle">(most deaths)</span>
+          </div>
+          <div class="fun-stat">
+            <span class="fun-title">Marathon Runner</span>
+            <span class="fun-value" id="stat-marathon-runner">--</span>
+            <span class="fun-subtitle">(most total distance)</span>
+          </div>
+        </div>
+
+        <div class="stats-section">
+          <h3>All Players</h3>
+          <div class="players-table-container">
+            <table class="players-table">
+              <thead>
+                <tr>
+                  <th>Player</th>
+                  <th>Best</th>
+                  <th>Runs</th>
+                  <th>Distance</th>
+                  <th>Jumps</th>
+                  <th>Dashes</th>
+                  <th>Deaths</th>
+                </tr>
+              </thead>
+              <tbody id="all-players-tbody">
+                <tr><td colspan="7">Loading...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- In-game UI (shown by default) -->
+    <div id="game-ui">
+      <div class="ui-overlay">
+        <img src="/logo.png" alt="Santa's Stellar Sprint" class="game-logo" id="game-logo" />
+        <div class="nav-links">
+          <button id="leaderboard-btn" class="nav-btn">Leaderboard</button>
+          <button id="stats-btn" class="nav-btn">Stats</button>
+          <button id="wallet-btn" class="nav-btn wallet-nav-btn">Connect Wallet</button>
+        </div>
+      </div>
+      <div id="wallet-status" class="wallet-status-small"></div>
+      <div class="score-display">
+        <span id="score">Score: 0</span>
+      </div>
+    </div>
+    <div id="debug-panel" class="debug-panel"></div>
+    <div id="game-container"></div>
+    <script>
+      // Generate full-page snowflakes
+      (function() {
+        const container = document.getElementById('snowflakes-bg');
+        if (!container) return;
+        const flakes = ['❄', '❅', '❆', '•', '∗'];
+        // Create 50 snowflakes spread across the page
+        for (let i = 0; i < 50; i++) {
+          const flake = document.createElement('div');
+          flake.className = 'snowflake';
+          flake.textContent = flakes[Math.floor(Math.random() * flakes.length)];
+          flake.style.left = Math.random() * 100 + '%';
+          flake.style.animationDuration = (5 + Math.random() * 10) + 's';
+          flake.style.animationDelay = Math.random() * 10 + 's';
+          flake.style.fontSize = (10 + Math.random() * 20) + 'px';
+          flake.style.opacity = 0.3 + Math.random() * 0.5;
+          container.appendChild(flake);
+        }
+      })();
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

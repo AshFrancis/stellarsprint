@@ -1,0 +1,41 @@
+/**
+ * Backend configuration loaded from environment variables
+ */
+import 'dotenv/config';
+
+export interface Config {
+  // Server
+  port: number;
+
+  // Competition
+  prizePool: string;
+  competitionEnd: string;
+
+  // Soroban (optional - for on-chain submission)
+  soroban: {
+    enabled: boolean;
+    rpcUrl: string;
+    networkPassphrase: string;
+    contractId: string;
+    adminSecret: string;
+  };
+}
+
+export function loadConfig(): Config {
+  return {
+    port: parseInt(process.env.PORT || '3001', 10),
+
+    prizePool: process.env.PRIZE_POOL || '1000 XLM',
+    competitionEnd: process.env.COMPETITION_END || '2025-01-01T00:00:00Z',
+
+    soroban: {
+      enabled: process.env.ENABLE_CHAIN_SUBMISSION === 'true',
+      rpcUrl: process.env.SOROBAN_RPC_URL || 'https://soroban-testnet.stellar.org',
+      networkPassphrase: process.env.STELLAR_NETWORK || 'Test SDF Network ; September 2015',
+      contractId: process.env.CONTRACT_ID || '',
+      adminSecret: process.env.ADMIN_SECRET || '',
+    },
+  };
+}
+
+export const config = loadConfig();

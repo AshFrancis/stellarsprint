@@ -1,0 +1,13 @@
+{
+  "name": "santa-runner",
+  "version": "1.0.0",
+  "private": true,
+  "packageManager": "pnpm@9.15.0",
+  "scripts": {
+    "dev:frontend": "pnpm --filter frontend dev",
+    "dev:backend": "pnpm --filter backend dev",
+    "build": "pnpm -r build",
+    "test": "pnpm --filter simulation test",
+    "test:determinism": "pnpm --filter simulation test:determinism"
+  }
+}
