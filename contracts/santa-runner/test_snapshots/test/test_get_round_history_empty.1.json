@@ -107,6 +107,14 @@
                             },
                             {
                               "key": {
+                                "symbol": "epoch_duration"
+                              },
+                              "val": {
+                                "u64": 259200
+                              }
+                            },
+                            {
+                              "key": {
                                 "symbol": "finalized"
                               },
                               "val": {
@@ -202,7 +210,8 @@
                 },
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
-                }
+                },
+                "void"
               ]
             }
           }

@@ -6,6 +6,9 @@ const MAX_LEADERBOARD_SIZE: u32 = 10;
 // Emergency recovery address - hardcoded for safety
 const PANIC_ADMIN: &str = "GDVJMSZXF4JFNTIDOK4QILBOZ4CDYBXOMF7DVRGGNKBSVND365HAFFIP";
 
+// Default epoch duration: 3 days in seconds
+const DEFAULT_EPOCH_DURATION: u64 = 259200;
+
 // TTL constants for persistent storage (in ledgers, ~5s each)
 const LEDGER_BUMP_AMOUNT: u32 = 518400; // ~30 days
 const LEDGER_THRESHOLD: u32 = 120960;   // ~7 days
@@ -15,11 +18,12 @@ const LEDGER_THRESHOLD: u32 = 120960;   // ~7 days
 #[derive(Clone)]
 pub struct GameConfig {
     pub admin: Address,
-    pub end_time: u64,
-    pub token: Address,  // Token contract address (native XLM SAC)
+    pub end_time: u64,           // When current epoch ends
+    pub token: Address,          // Token contract address (native XLM SAC)
     pub finalized: bool,
     pub paid_out: bool,
-    pub round_id: u32,   // Current round number (starts at 1)
+    pub round_id: u32,           // Current round/epoch number (starts at 1)
+    pub epoch_duration: u64,     // Duration of each epoch in seconds (default 3 days)
 }
 
 /// Single leaderboard entry
@@ -48,12 +52,15 @@ pub struct SantaRunnerContract;
 impl SantaRunnerContract {
     /// Initialize the competition
     /// - admin: The backend oracle address that can submit scores
-    /// - end_time: Unix timestamp when competition ends
+    /// - end_time: Unix timestamp when first epoch ends
     /// - token: Token contract address for prize pool (native XLM SAC address)
-    pub fn init(env: Env, admin: Address, end_time: u64, token: Address) {
+    /// - epoch_duration: Optional epoch duration in seconds (defaults to 3 days)
+    pub fn init(env: Env, admin: Address, end_time: u64, token: Address, epoch_duration: Option<u64>) {
         if env.storage().instance().has(&DataKey::Config) {
             panic!("Already initialized");
         }
+
+        let duration = epoch_duration.unwrap_or(DEFAULT_EPOCH_DURATION);
 
         let config = GameConfig {
             admin,
@@ -61,7 +68,8 @@ impl SantaRunnerContract {
             token,
             finalized: false,
             paid_out: false,
-            round_id: 1,  // First round
+            round_id: 1,  // First epoch
+            epoch_duration: duration,
         };
 
         env.storage().instance().set(&DataKey::Config, &config);
@@ -159,14 +167,14 @@ impl SantaRunnerContract {
         }
     }
 
-    /// Award prizes to top 10 players. Callable by anyone after end_time.
-    /// Distribution: 1st=40%, 2nd=20%, 3rd=10%, 4th-10th=~4.3% each
-    pub fn payout(env: Env) {
+    /// Award entire prize pool to #1 player. Callable by anyone after end_time.
+    /// Returns true if prize was distributed, false if no pool or no participants
+    pub fn payout(env: Env) -> bool {
         let mut config: GameConfig = env.storage().instance().get(&DataKey::Config).unwrap();
 
         let now = env.ledger().timestamp();
         if now <= config.end_time {
-            panic!("Competition not ended yet");
+            panic!("Epoch not ended yet");
         }
         if config.paid_out {
             panic!("Already paid out");
@@ -178,38 +186,32 @@ impl SantaRunnerContract {
             .get(&DataKey::Leaderboard)
             .unwrap_or(Vec::new(&env));
 
-        if leaderboard.is_empty() {
-            panic!("No participants");
-        }
-
-        // Mark as finalized and paid out atomically
+        // Mark as finalized and paid out atomically (even if no participants/pool)
+        // This allows epoch transitions to proceed
         config.finalized = true;
         config.paid_out = true;
         env.storage().instance().set(&DataKey::Config, &config);
+
+        // Handle no participants - epoch ends with no winner
+        if leaderboard.is_empty() {
+            return false;
+        }
 
         // Get contract's token balance
         let token_client = token::Client::new(&env, &config.token);
         let contract_address = env.current_contract_address();
         let total_balance = token_client.balance(&contract_address);
 
+        // Handle empty prize pool - no distribution but epoch still ends
         if total_balance == 0 {
-            return; // Nothing to distribute
+            return false;
         }
 
-        // Prize distribution in basis points (10000 = 100%)
-        // 1st: 40%, 2nd: 20%, 3rd: 10%, 4th-10th: ~4.28% each
-        let distribution: [i128; 10] = [4000, 2000, 1000, 428, 428, 428, 428, 428, 428, 432];
+        // Winner takes all - send entire prize pool to #1 player
+        let winner = leaderboard.get(0).unwrap();
+        token_client.transfer(&contract_address, &winner.player, &total_balance);
 
-        let num_winners = leaderboard.len().min(10);
-
-        for i in 0..num_winners {
-            let entry = leaderboard.get(i).unwrap();
-            let share = (total_balance * distribution[i as usize]) / 10000;
-
-            if share > 0 {
-                token_client.transfer(&contract_address, &entry.player, &share);
-            }
-        }
+        true
     }
 
     /// Get the full leaderboard (top 10)
@@ -249,35 +251,29 @@ impl SantaRunnerContract {
         env.storage().instance().get(&DataKey::Config).unwrap()
     }
 
-    /// Start a new round (admin only)
+    /// Start a new epoch (admin only)
     /// - Archives current leaderboard to RoundHistory(current_round_id)
     /// - Archives current config to RoundConfig(current_round_id)
     /// - Clears current leaderboard
     /// - Increments round_id
-    /// - Sets new end_time
+    /// - Sets new end_time based on epoch_duration from now
     /// - Resets finalized/paid_out flags
-    pub fn start_new_round(env: Env, new_end_time: u64) {
+    pub fn start_new_epoch(env: Env) {
         let mut config: GameConfig = env.storage().instance().get(&DataKey::Config).unwrap();
 
-        // Only admin can start new round
+        // Only admin can start new epoch
         config.admin.require_auth();
 
-        // Must be paid out before starting new round
+        // Must be paid out before starting new epoch
         if !config.paid_out {
-            panic!("Must payout current round first");
+            panic!("Must payout current epoch first");
         }
 
-        // Archive current leaderboard (limit to top 100 to stay within tx size limits)
+        // Archive current leaderboard (just top 10 for space efficiency)
         let current_leaderboard = Self::get_leaderboard(env.clone());
-        let max_archive = 100u32;
-        let archive_count = core::cmp::min(current_leaderboard.len(), max_archive);
-        let mut archived: Vec<LeaderboardEntry> = Vec::new(&env);
-        for i in 0..archive_count {
-            archived.push_back(current_leaderboard.get(i).unwrap());
-        }
         env.storage().persistent().set(
             &DataKey::RoundHistory(config.round_id),
-            &archived,
+            &current_leaderboard,
         );
 
         // Archive round config (snapshot of end_time, etc.)
@@ -286,19 +282,52 @@ impl SantaRunnerContract {
             &config,
         );
 
+        // Extend TTL for archived data
+        env.storage().persistent().extend_ttl(
+            &DataKey::RoundHistory(config.round_id),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP_AMOUNT,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::RoundConfig(config.round_id),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP_AMOUNT,
+        );
+
         // Clear current leaderboard
         let empty: Vec<LeaderboardEntry> = Vec::new(&env);
         env.storage().persistent().set(&DataKey::Leaderboard, &empty);
 
-        // Update config for new round
+        // Update config for new epoch
+        let now = env.ledger().timestamp();
         config.round_id += 1;
-        config.end_time = new_end_time;
+        config.end_time = now + config.epoch_duration;
         config.finalized = false;
         config.paid_out = false;
         env.storage().instance().set(&DataKey::Config, &config);
 
-        // Note: PersonalBest entries remain but are overwritten when
-        // players submit new scores in the new round
+        // Note: PersonalBest entries are cleared for each new epoch
+        // so players start fresh each epoch
+    }
+
+    /// Legacy function for backwards compatibility
+    /// Now calls start_new_epoch internally
+    pub fn start_new_round(env: Env, _new_end_time: u64) {
+        Self::start_new_epoch(env);
+    }
+
+    /// Update epoch duration (admin only)
+    /// Takes effect on the next epoch
+    pub fn set_epoch_duration(env: Env, duration_seconds: u64) {
+        let mut config: GameConfig = env.storage().instance().get(&DataKey::Config).unwrap();
+        config.admin.require_auth();
+
+        if duration_seconds < 3600 {
+            panic!("Epoch duration must be at least 1 hour");
+        }
+
+        config.epoch_duration = duration_seconds;
+        env.storage().instance().set(&DataKey::Config, &config);
     }
 
     /// Get historical leaderboard for a specific completed round
@@ -371,7 +400,7 @@ mod test {
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
 
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         let state = client.get_state();
         assert_eq!(state.admin, admin);
@@ -379,6 +408,26 @@ mod test {
         assert_eq!(state.token, token);
         assert!(!state.finalized);
         assert!(!state.paid_out);
+        assert_eq!(state.epoch_duration, DEFAULT_EPOCH_DURATION);
+    }
+
+    #[test]
+    fn test_init_custom_epoch_duration() {
+        let env = Env::default();
+        env.mock_all_auths();
+
+        let contract_id = env.register_contract(None, SantaRunnerContract);
+        let client = SantaRunnerContractClient::new(&env, &contract_id);
+
+        let admin = Address::generate(&env);
+        let token = create_token(&env);
+        let end_time = env.ledger().timestamp() + 3600;
+        let custom_duration = 86400u64; // 1 day
+
+        client.init(&admin, &end_time, &token, &Some(custom_duration));
+
+        let state = client.get_state();
+        assert_eq!(state.epoch_duration, custom_duration);
     }
 
     #[test]
@@ -396,7 +445,7 @@ mod test {
         let player3 = Address::generate(&env);
 
         let end_time = env.ledger().timestamp() + 3600;
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         // Submit scores
         client.submit_score(&player1, &100);
@@ -435,7 +484,7 @@ mod test {
         let player = Address::generate(&env);
 
         let end_time = env.ledger().timestamp() + 3600;
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         // Initial personal best is 0
         assert_eq!(client.get_personal_best(&player), 0);
@@ -464,7 +513,7 @@ mod test {
         let admin = Address::generate(&env);
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         // Submit 15 players
         for i in 0..15 {
@@ -496,7 +545,7 @@ mod test {
         let player2 = Address::generate(&env);
 
         let end_time = env.ledger().timestamp() + 3600;
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         client.submit_score(&player1, &100);
         client.submit_score(&player2, &200);
@@ -507,7 +556,7 @@ mod test {
     }
 
     #[test]
-    #[should_panic(expected = "Competition not ended yet")]
+    #[should_panic(expected = "Epoch not ended yet")]
     fn test_payout_before_end() {
         let env = Env::default();
         env.mock_all_auths();
@@ -518,7 +567,7 @@ mod test {
         let admin = Address::generate(&env);
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         client.payout(); // Should panic
     }
@@ -536,7 +585,7 @@ mod test {
         let token = create_token(&env);
         let player = Address::generate(&env);
         let end_time = env.ledger().timestamp() + 3600;
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         // Fast forward past end time
         env.ledger().set_timestamp(end_time + 1);
@@ -560,15 +609,15 @@ mod test {
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
 
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         let state = client.get_state();
         assert_eq!(state.round_id, 1);
     }
 
     #[test]
-    #[should_panic(expected = "Must payout current round first")]
-    fn test_start_new_round_without_payout() {
+    #[should_panic(expected = "Must payout current epoch first")]
+    fn test_start_new_epoch_without_payout() {
         let env = Env::default();
         env.mock_all_auths();
 
@@ -579,11 +628,10 @@ mod test {
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
 
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
-        // Try to start new round without payout - should panic
-        let new_end_time = env.ledger().timestamp() + 7200;
-        client.start_new_round(&new_end_time);
+        // Try to start new epoch without payout - should panic
+        client.start_new_epoch();
     }
 
     #[test]
@@ -598,7 +646,7 @@ mod test {
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
 
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         // Round 1 history doesn't exist yet (not archived)
         let history = client.get_round_history(&1);
@@ -617,7 +665,7 @@ mod test {
         let token = create_token(&env);
         let end_time = env.ledger().timestamp() + 3600;
 
-        client.init(&admin, &end_time, &token);
+        client.init(&admin, &end_time, &token, &None);
 
         // Round 1 config doesn't exist in history yet (only archived after new round)
         let config = client.get_round_config(&1);

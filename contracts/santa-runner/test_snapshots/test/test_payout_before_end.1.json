@@ -107,6 +107,14 @@
                             },
                             {
                               "key": {
+                                "symbol": "epoch_duration"
+                              },
+                              "val": {
+                                "u64": 259200
+                              }
+                            },
+                            {
+                              "key": {
                                 "symbol": "finalized"
                               },
                               "val": {
@@ -202,7 +210,8 @@
                 },
                 {
                   "address": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAHK3M"
-                }
+                },
+                "void"
               ]
             }
           }
@@ -268,7 +277,7 @@
               }
             ],
             "data": {
-              "string": "caught panic 'Competition not ended yet' from contract function 'Symbol(payout)'"
+              "string": "caught panic 'Epoch not ended yet' from contract function 'Symbol(payout)'"
             }
           }
         }
