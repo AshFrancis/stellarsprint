@@ -32,3 +32,9 @@ contracts/*/target/
 *.key
 *.pem
 credentials.json
+
+# SQLite database files
+data/
+*.db
+*.db-wal
+*.db-shm
