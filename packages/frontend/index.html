@@ -8,6 +8,11 @@
     <!-- Favicon -->
     <link rel="icon" type="image/png" href="/favicon.png" />
 
+    <!-- Pixel Art Font -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&family=Black+Ops+One&family=BBH+Sans+Bogle:wght@700&display=swap" rel="stylesheet">
+
     <!-- Open Graph / Social Media -->
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Santa's Stellar Sprint" />
@@ -46,7 +51,7 @@
         gap: 15px;
       }
       .game-logo {
-        height: 50px;
+        height: 60px;
         width: auto;
         cursor: pointer;
         transition: transform 0.2s ease;
@@ -86,10 +91,48 @@
         color: #fff;
       }
       .wallet-nav-btn.connected {
-        background: rgba(42, 122, 42, 0.8);
+        background: rgba(0, 0, 0, 0.6);
       }
       .wallet-nav-btn.connected:hover {
-        background: rgba(42, 122, 42, 1);
+        background: rgba(0, 0, 0, 0.8);
+      }
+      .wallet-container {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .testnet-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        background: rgba(0, 0, 0, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 12px;
+        padding: 4px 10px;
+        font-size: 11px;
+        color: #aaa;
+      }
+      .green-dot {
+        width: 8px;
+        height: 8px;
+        background: #4a4;
+        border-radius: 50%;
+        box-shadow: 0 0 4px #4a4;
+      }
+      .logout-btn {
+        background: rgba(0, 0, 0, 0.6);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        border-radius: 4px;
+        color: #aaa;
+        font-size: 14px;
+        padding: 4px 8px;
+        cursor: pointer;
+        transition: all 0.2s ease;
+      }
+      .logout-btn:hover {
+        background: rgba(196, 30, 58, 0.8);
+        border-color: #c41e3a;
+        color: #fff;
       }
       .wallet-btn {
         background: #c41e3a;
@@ -110,12 +153,28 @@
       }
       .score-display {
         position: fixed;
-        top: 8px;
-        right: 20px;
+        top: 12px;
+        right: 130px;
         font-size: 20px;
-        color: #ffd700;
-        text-shadow: 2px 2px 4px rgba(0,0,0,0.5);
+        color: #ffffff;
+        background: rgba(0, 0, 0, 0.25);
+        padding: 8px 16px;
+        border-radius: 8px;
         z-index: 100;
+        display: flex;
+        gap: 16px;
+        align-items: center;
+      }
+      .pb-display {
+        font-size: 14px;
+        color: #aaa;
+      }
+      .pb-display .pb-label {
+        color: #888;
+      }
+      .pb-display .pb-value {
+        color: #ffd700;
+        font-weight: bold;
       }
       .status {
         margin-top: 10px;
@@ -131,6 +190,7 @@
         z-index: 100;
       }
       .debug-panel {
+        display: none;
         position: fixed;
         bottom: 20px;
         left: 20px;
@@ -279,6 +339,82 @@
       .modal-content {
         scrollbar-width: thin;
         scrollbar-color: #cc3333 #1a3d1a;
+      }
+
+      /* Discord name modal - smaller variant */
+      .discord-modal .modal-content {
+        max-width: 400px;
+        text-align: center;
+      }
+      .discord-modal .modal-header {
+        justify-content: center;
+        border-bottom: none;
+        padding-bottom: 10px;
+      }
+      .discord-modal .modal-header h2 {
+        font-size: 22px;
+      }
+      .discord-modal-body {
+        display: flex;
+        flex-direction: column;
+        gap: 15px;
+      }
+      .discord-modal-body p {
+        color: #ccc;
+        font-size: 14px;
+        line-height: 1.5;
+      }
+      .discord-input {
+        width: 100%;
+        padding: 12px 15px;
+        font-size: 16px;
+        border: 2px solid #2d5a2d;
+        border-radius: 8px;
+        background: rgba(0, 0, 0, 0.4);
+        color: #fff;
+        font-family: inherit;
+        outline: none;
+        transition: border-color 0.2s ease;
+      }
+      .discord-input:focus {
+        border-color: #ffcc00;
+      }
+      .discord-input::placeholder {
+        color: #666;
+      }
+      .discord-modal-buttons {
+        display: flex;
+        gap: 10px;
+        justify-content: center;
+        margin-top: 10px;
+      }
+      .discord-btn {
+        padding: 10px 20px;
+        font-size: 14px;
+        border-radius: 8px;
+        cursor: pointer;
+        font-family: inherit;
+        font-weight: bold;
+        transition: all 0.15s ease;
+      }
+      .discord-btn-primary {
+        background: linear-gradient(180deg, #228b22 0%, #155a15 100%);
+        border: 2px solid #ffcc00;
+        color: #fff;
+        box-shadow: 0 3px 0 #0a3d0a;
+      }
+      .discord-btn-primary:hover {
+        background: linear-gradient(180deg, #2ca02c 0%, #1a6b1a 100%);
+        transform: translateY(-1px);
+      }
+      .discord-btn-secondary {
+        background: transparent;
+        border: 2px solid #555;
+        color: #888;
+      }
+      .discord-btn-secondary:hover {
+        border-color: #888;
+        color: #ccc;
       }
 
       /* Prize and countdown banners - Christmas ribbon style */
@@ -549,6 +685,57 @@
         text-shadow: 0 1px 2px rgba(0,0,0,0.3);
       }
 
+      /* Top Runs Section */
+      .top-runs-section {
+        background: rgba(0,0,0,0.2);
+        border-radius: 10px;
+        padding: 15px;
+        border: 2px solid #2d5a2d;
+      }
+      .top-runs-header {
+        color: #ffcc00;
+        font-size: 16px;
+        margin-bottom: 12px;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .top-runs-header::before {
+        content: '🎬';
+        font-size: 16px;
+      }
+      .watch-btn-col { width: 70px; text-align: center; }
+      .watch-btn {
+        background: linear-gradient(180deg, #4a9e4a 0%, #2d7a2d 100%);
+        color: white;
+        border: 2px solid #ffcc00;
+        padding: 6px 12px;
+        font-size: 11px;
+        cursor: pointer;
+        border-radius: 6px;
+        font-family: inherit;
+        font-weight: bold;
+        text-shadow: 0 1px 2px rgba(0,0,0,0.5);
+        box-shadow: 0 2px 0 #0d3d0d;
+        transition: all 0.1s ease;
+      }
+      .watch-btn:hover {
+        background: linear-gradient(180deg, #5cb85c 0%, #3d8b3d 100%);
+        transform: translateY(-1px);
+        box-shadow: 0 3px 0 #0d3d0d;
+      }
+      .watch-btn:active {
+        transform: translateY(1px);
+        box-shadow: 0 1px 0 #0d3d0d;
+      }
+      .watch-btn:disabled {
+        background: #555;
+        border-color: #444;
+        cursor: not-allowed;
+        box-shadow: none;
+      }
+
       /* Logo */
       .start-logo {
         max-width: 500px;
@@ -796,6 +983,70 @@
         border-color: #444;
         color: #666;
       }
+
+      /* Responsive styles for small screens */
+      @media (max-width: 900px) {
+        .score-display {
+          right: 12px;
+          top: auto;
+          bottom: 12px;
+          flex-direction: column;
+          gap: 4px;
+          font-size: 18px;
+        }
+        .pb-display {
+          font-size: 12px;
+        }
+      }
+
+      @media (max-width: 600px) {
+        .ui-overlay {
+          gap: 8px;
+        }
+        .game-logo {
+          height: 40px;
+        }
+        .nav-btn {
+          padding: 6px 10px;
+          font-size: 12px;
+        }
+        .testnet-pill {
+          padding: 3px 6px;
+          font-size: 10px;
+        }
+        .score-display {
+          font-size: 16px;
+          padding: 6px 12px;
+        }
+      }
+
+      @media (max-width: 480px) {
+        .ui-overlay {
+          flex-direction: column;
+          align-items: flex-start;
+          gap: 6px;
+        }
+        .nav-links {
+          flex-wrap: wrap;
+          gap: 4px;
+        }
+        .game-logo {
+          height: 35px;
+        }
+        .nav-btn {
+          padding: 5px 8px;
+          font-size: 11px;
+        }
+        .score-display {
+          bottom: 10px;
+          right: 10px;
+          font-size: 14px;
+          padding: 5px 10px;
+        }
+        .pb-display {
+          font-size: 11px;
+        }
+      }
     </style>
   </head>
   <body>
@@ -836,6 +1087,23 @@
       </div>
     </div>
 
+    <!-- Discord Name Modal -->
+    <div id="discord-modal" class="modal discord-modal hidden">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h2>Set Your Name</h2>
+        </div>
+        <div class="discord-modal-body">
+          <p>Enter your Discord username to appear on the leaderboard. This is optional.</p>
+          <input type="text" id="discord-modal-input" class="discord-input" placeholder="e.g. santa_claus" maxlength="32" autocomplete="off">
+          <div class="discord-modal-buttons">
+            <button id="discord-skip" class="discord-btn discord-btn-secondary">Skip</button>
+            <button id="discord-save" class="discord-btn discord-btn-primary">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <!-- Leaderboard Modal -->
     <div id="leaderboard-modal" class="modal hidden">
       <div class="modal-content">
@@ -865,6 +1133,14 @@
             <span class="score-col">Score</span>
           </div>
           <div id="leaderboard-entries" class="leaderboard-entries">
+            <!-- Dynamically populated -->
+          </div>
+        </div>
+
+        <!-- Top Runs with Replays -->
+        <div id="top-runs-section" class="top-runs-section" style="margin-top: 20px;">
+          <h3 class="top-runs-header">Top Runs (with Replay)</h3>
+          <div id="top-runs-entries" class="leaderboard-entries">
             <!-- Dynamically populated -->
           </div>
         </div>
@@ -968,16 +1244,20 @@
     <!-- In-game UI (shown by default) -->
     <div id="game-ui">
       <div class="ui-overlay">
-        <img src="/logo.png" alt="Santa's Stellar Sprint" class="game-logo" id="game-logo" />
+        <img src="/new-logo.png" alt="Santa's Stellar Sprint" class="game-logo" id="game-logo" />
         <div class="nav-links">
           <button id="leaderboard-btn" class="nav-btn">Leaderboard</button>
           <button id="stats-btn" class="nav-btn">Stats</button>
-          <button id="wallet-btn" class="nav-btn wallet-nav-btn">Connect Wallet</button>
+          <div id="wallet-container" class="wallet-container">
+            <button id="wallet-btn" class="nav-btn wallet-nav-btn">Connect Wallet</button>
+            <span id="testnet-pill" class="testnet-pill" style="display: none;"><span class="green-dot"></span>Mainnet</span>
+            <button id="logout-btn" class="logout-btn" style="display: none;" title="Disconnect wallet"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path><polyline points="16 17 21 12 16 7"></polyline><line x1="21" y1="12" x2="9" y2="12"></line></svg></button>
+          </div>
         </div>
       </div>
-      <div id="wallet-status" class="wallet-status-small"></div>
       <div class="score-display">
         <span id="score">Score: 0</span>
+        <span class="pb-display" id="pb-display"></span>
       </div>
     </div>
     <div id="debug-panel" class="debug-panel"></div>
