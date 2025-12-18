@@ -15,3 +15,10 @@ primary_region = 'sjc'
   memory = '512mb'
   cpu_kind = 'shared'
   cpus = 1
+
+[mounts]
+  source = "santa_data"
+  destination = "/data"
+
+[env]
+  DB_PATH = "/data/santa-runner.db"
