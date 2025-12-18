@@ -243,6 +243,7 @@ export class GameScene extends Phaser.Scene {
         this.updatePBDisplay();
       }
     });
+
   }
 
   private async fetchPlayerStats(): Promise<void> {
@@ -3351,6 +3352,13 @@ export class GameScene extends Phaser.Scene {
         this.platformGraphics.fillRect(wx + windowWidth / 2 - 1, wy, 2, windowHeight);
       }
     }
+  }
+
+  /**
+   * Public method to show a message from Santa (for external callers like main.ts)
+   */
+  public showMessage(message: string): void {
+    this.showSpeechBubble(message);
   }
 
   /**

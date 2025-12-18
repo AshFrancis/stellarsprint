@@ -100,8 +100,10 @@ function handleDiscordSkip(): void {
 discordSaveBtn.addEventListener('click', handleDiscordSave);
 discordSkipBtn.addEventListener('click', handleDiscordSkip);
 
-// Allow Enter key to save
+// Allow Enter key to save, and stop propagation to prevent game from capturing WASD
 discordModalInput.addEventListener('keydown', (e) => {
+  // Stop propagation so Phaser doesn't capture WASD keys
+  e.stopPropagation();
   if (e.key === 'Enter') {
     handleDiscordSave();
   } else if (e.key === 'Escape') {
@@ -193,6 +195,15 @@ walletBtn.addEventListener('click', async () => {
     console.error('Wallet connection failed:', err);
     walletBtn.textContent = 'Connect Wallet';
     walletBtn.disabled = false;
+
+    // Check if it's a wrong network error and show Santa message
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    if (errorMessage.includes('Wrong network') && game) {
+      const scene = game.scene.getScene('GameScene') as GameScene;
+      if (scene) {
+        scene.showMessage('Make sure your\nwallet is set\nto Mainnet!');
+      }
+    }
   }
 });
 
