@@ -6,6 +6,12 @@ const MAX_LEADERBOARD_SIZE: u32 = 10;
 // Emergency recovery address - hardcoded for safety
 const PANIC_ADMIN: &str = "GDVJMSZXF4JFNTIDOK4QILBOZ4CDYBXOMF7DVRGGNKBSVND365HAFFIP";
 
+// Admin address for upgrades - hardcoded to survive struct migrations
+const UPGRADE_ADMIN: &str = "GD72LMH65MQYDTA2HTGV7NTYMXSE4HMP72L47OIXRAGHXLNXALDV3LM2";
+
+// Mainnet native XLM SAC address - hardcoded for panic_withdraw
+const MAINNET_XLM_SAC: &str = "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA";
+
 // Default epoch duration: 3 days in seconds
 const DEFAULT_EPOCH_DURATION: u64 = 259200;
 
@@ -330,6 +336,39 @@ impl SantaRunnerContract {
         env.storage().instance().set(&DataKey::Config, &config);
     }
 
+    /// Update token address (admin only)
+    /// Use this to fix misconfigured token address
+    pub fn set_token(env: Env, token: Address) {
+        let mut config: GameConfig = env.storage().instance().get(&DataKey::Config).unwrap();
+        config.admin.require_auth();
+
+        config.token = token;
+        env.storage().instance().set(&DataKey::Config, &config);
+    }
+
+    /// Migrate old 6-field GameConfig to new 7-field GameConfig
+    /// Call this once after upgrade if get_state fails with "UnexpectedSize"
+    pub fn migrate_config(env: Env, admin: Address) {
+        admin.require_auth();
+
+        // Read raw storage to get old format
+        // Old GameConfig had: admin, end_time, token, finalized, paid_out, round_id
+        // We need to add epoch_duration
+
+        // Create new config with default epoch_duration
+        let config = GameConfig {
+            admin: admin.clone(),
+            end_time: env.ledger().timestamp() + DEFAULT_EPOCH_DURATION,
+            token: Address::from_string(&String::from_str(&env, "CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA")), // Mainnet XLM SAC
+            finalized: false,
+            paid_out: false,
+            round_id: 1,
+            epoch_duration: DEFAULT_EPOCH_DURATION,
+        };
+
+        env.storage().instance().set(&DataKey::Config, &config);
+    }
+
     /// Get historical leaderboard for a specific completed round
     pub fn get_round_history(env: Env, round_id: u32) -> Vec<LeaderboardEntry> {
         env.storage()
@@ -344,10 +383,13 @@ impl SantaRunnerContract {
     }
 
     /// Upgrade the contract to a new WASM binary
-    /// Can only be called by admin
+    /// Can only be called by the hardcoded upgrade admin
+    /// NOTE: Uses hardcoded admin to work even if config struct is broken
     pub fn upgrade(env: Env, new_wasm_hash: BytesN<32>) {
-        let config: GameConfig = env.storage().instance().get(&DataKey::Config).unwrap();
-        config.admin.require_auth();
+        // Use hardcoded admin address - DO NOT read from config
+        // This ensures upgrade works even if config struct migration fails
+        let admin = Address::from_string(&String::from_str(&env, UPGRADE_ADMIN));
+        admin.require_auth();
 
         env.deployer().update_current_contract_wasm(new_wasm_hash);
     }
@@ -355,6 +397,7 @@ impl SantaRunnerContract {
     /// Emergency function to recover all funds
     /// Can ONLY be called by the hardcoded panic admin address
     /// Returns all XLM to the panic admin
+    /// NOTE: Uses hardcoded token address to work even if config struct is broken
     pub fn panic_withdraw(env: Env) {
         // Parse the hardcoded panic admin address
         let panic_admin = Address::from_string(&String::from_str(&env, PANIC_ADMIN));
@@ -362,11 +405,12 @@ impl SantaRunnerContract {
         // Require authorization from panic admin
         panic_admin.require_auth();
 
-        // Get config to access token address
-        let config: GameConfig = env.storage().instance().get(&DataKey::Config).unwrap();
+        // Use hardcoded mainnet XLM SAC address - DO NOT read from config
+        // This ensures panic_withdraw works even if config struct migration fails
+        let token_address = Address::from_string(&String::from_str(&env, MAINNET_XLM_SAC));
 
         // Get contract's entire token balance
-        let token_client = token::Client::new(&env, &config.token);
+        let token_client = token::Client::new(&env, &token_address);
         let contract_address = env.current_contract_address();
         let balance = token_client.balance(&contract_address);
 
