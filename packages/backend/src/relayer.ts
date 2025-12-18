@@ -326,33 +326,49 @@ export class SorobanRelayer {
   }
 
   /**
-   * Get the contract's XLM balance (prize pool)
+   * Get the contract's XLM balance (prize pool) by querying the XLM SAC
    */
   async getPrizePool(): Promise<string> {
     try {
-      // Use Horizon API to get the contract's XLM balance
-      const horizonUrl = config.soroban.rpcUrl.includes('testnet')
-        ? 'https://horizon-testnet.stellar.org'
-        : 'https://horizon.stellar.org';
-
-      const response = await fetch(`${horizonUrl}/accounts/${config.soroban.contractId}`);
-
-      if (!response.ok) {
-        console.log('[RELAYER] Contract account not found or has no balance yet');
+      // Get the token address from the contract state
+      const state = await this.getState();
+      if (!state || !state.token) {
+        console.log('[RELAYER] No token configured in contract');
         return '0 XLM';
       }
 
-      const accountData = await response.json();
-      const nativeBalance = accountData.balances?.find(
-        (b: { asset_type: string }) => b.asset_type === 'native'
-      );
+      // Create SAC token contract client
+      const tokenContract = new Contract(state.token);
+      const account = await this.server.getAccount(this.adminKeypair.publicKey());
 
-      if (nativeBalance) {
-        const xlm = parseFloat(nativeBalance.balance);
-        return `${xlm.toLocaleString()} XLM`;
+      // Query balance of our game contract from the token contract
+      const contractAddress = new Address(config.soroban.contractId);
+
+      const tx = new TransactionBuilder(account, {
+        fee: '100',
+        networkPassphrase: this.networkPassphrase,
+      })
+        .addOperation(tokenContract.call('balance', contractAddress.toScVal()))
+        .setTimeout(30)
+        .build();
+
+      const simulated = await this.server.simulateTransaction(tx);
+
+      if ('error' in simulated) {
+        console.error('[RELAYER] Balance simulation error:', simulated.error);
+        return '0 XLM';
       }
 
-      return '0 XLM';
+      if (!simulated.result) {
+        return '0 XLM';
+      }
+
+      // Parse the i128 balance result
+      const balanceScVal = simulated.result.retval;
+      const balanceStroops = scValToNative(balanceScVal) as bigint;
+      const xlm = Number(balanceStroops) / 10_000_000;
+
+      return `${xlm.toLocaleString()} XLM`;
     } catch (err) {
       console.error('[RELAYER] Failed to get prize pool:', err);
       return config.prizePool || '0 XLM';
