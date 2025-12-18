@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Debug - Santa Runner</title>
+    <style>
+      * {
+        margin: 0;
+        padding: 0;
+        box-sizing: border-box;
+      }
+      body {
+        font-family: 'Courier New', monospace;
+        background: #1a1a2e;
+        color: #eee;
+        padding: 40px;
+        min-height: 100vh;
+      }
+      h1 {
+        color: #ffcc00;
+        margin-bottom: 30px;
+      }
+      .section {
+        background: rgba(0, 0, 0, 0.4);
+        border: 2px solid #333;
+        border-radius: 10px;
+        padding: 20px;
+        margin-bottom: 20px;
+      }
+      .section h2 {
+        color: #ff6b6b;
+        margin-bottom: 15px;
+        font-size: 18px;
+      }
+      .info {
+        margin-bottom: 15px;
+        padding: 10px;
+        background: rgba(0, 0, 0, 0.3);
+        border-radius: 5px;
+      }
+      .info label {
+        color: #888;
+        display: block;
+        font-size: 12px;
+        margin-bottom: 4px;
+      }
+      .info code {
+        color: #4ade80;
+        word-break: break-all;
+      }
+      button {
+        background: linear-gradient(180deg, #ff4d4d 0%, #cc0000 100%);
+        color: white;
+        border: 2px solid #ffcc00;
+        padding: 15px 30px;
+        font-size: 16px;
+        cursor: pointer;
+        border-radius: 8px;
+        font-family: inherit;
+        font-weight: bold;
+        margin: 10px 5px 10px 0;
+        transition: all 0.15s ease;
+      }
+      button:hover:not(:disabled) {
+        background: linear-gradient(180deg, #ff6666 0%, #dd2222 100%);
+        transform: translateY(-2px);
+      }
+      button:disabled {
+        background: #555;
+        border-color: #444;
+        cursor: not-allowed;
+      }
+      button.secondary {
+        background: linear-gradient(180deg, #4a9e4a 0%, #2d7a2d 100%);
+      }
+      button.secondary:hover:not(:disabled) {
+        background: linear-gradient(180deg, #5cb85c 0%, #3d8b3d 100%);
+      }
+      #status {
+        margin-top: 20px;
+        padding: 15px;
+        border-radius: 8px;
+        background: rgba(0, 0, 0, 0.5);
+        min-height: 100px;
+        white-space: pre-wrap;
+        font-size: 13px;
+      }
+      #status.success {
+        border: 2px solid #4ade80;
+      }
+      #status.error {
+        border: 2px solid #ff6b6b;
+      }
+      #status.pending {
+        border: 2px solid #ffcc00;
+      }
+      .warning {
+        background: rgba(255, 107, 107, 0.2);
+        border: 1px solid #ff6b6b;
+        padding: 15px;
+        border-radius: 8px;
+        margin-bottom: 20px;
+      }
+      .warning strong {
+        color: #ff6b6b;
+      }
+      a {
+        color: #ffcc00;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Debug Panel</h1>
+
+    <div class="warning">
+      <strong>Warning:</strong> This page contains admin functions that affect real funds on mainnet.
+      <br>Only the hardcoded panic admin can execute panic_withdraw.
+    </div>
+
+    <div class="section">
+      <h2>Contract Info</h2>
+      <div class="info">
+        <label>Contract ID</label>
+        <code id="contract-id">CBQTSZ4BFC5ZOZTD2MYCLCIQSYC6HZH5ABGDEVCD3Z7UDWGMALL2YVKO</code>
+      </div>
+      <div class="info">
+        <label>Panic Admin (hardcoded)</label>
+        <code>GDVJMSZXF4JFNTIDOK4QILBOZ4CDYBXOMF7DVRGGNKBSVND365HAFFIP</code>
+      </div>
+      <div class="info">
+        <label>XLM SAC (hardcoded)</label>
+        <code>CAS3J7GYLGXMF6TDJBBYYSE3HQ6BBSMLNUQ34T6TZMYMW2EVH34XOWMA</code>
+      </div>
+    </div>
+
+    <div class="section">
+      <h2>Wallet Connection</h2>
+      <div class="info">
+        <label>Connected Address</label>
+        <code id="wallet-address">Not connected</code>
+      </div>
+      <button id="connect-btn" class="secondary">Connect Freighter</button>
+    </div>
+
+    <div class="section">
+      <h2>Contract State</h2>
+      <div class="info">
+        <label>Prize Pool Balance</label>
+        <code id="prize-pool">Loading...</code>
+      </div>
+      <button id="refresh-state-btn" class="secondary">Refresh State</button>
+    </div>
+
+    <div class="section">
+      <h2>Emergency Functions</h2>
+      <p style="margin-bottom: 15px; color: #888;">
+        panic_withdraw() returns all XLM to the panic admin address.
+        <br>Can ONLY be called by the hardcoded panic admin.
+      </p>
+      <button id="panic-btn">Execute panic_withdraw()</button>
+    </div>
+
+    <div class="section">
+      <h2>Status Log</h2>
+      <div id="status">Ready. Connect wallet to get started.</div>
+    </div>
+
+    <p style="margin-top: 30px;"><a href="/">Back to Game</a></p>
+
+    <script type="module" src="/src/debug.ts"></script>
+  </body>
+</html>

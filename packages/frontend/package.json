@@ -11,6 +11,7 @@
     "@creit.tech/stellar-wallets-kit": "^1.2.0",
     "@santa-runner/simulation": "workspace:*",
     "@stellar/freighter-api": "^6.0.1",
+    "@stellar/stellar-sdk": "^12.0.0",
     "buffer": "^6.0.3",
     "phaser": "^3.80.1"
   },
