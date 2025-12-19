@@ -366,3 +366,4 @@ export function clearAllStoredData(): void {
     // Ignore
   }
 }
+

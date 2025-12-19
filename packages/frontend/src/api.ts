@@ -74,6 +74,31 @@ export interface PlayerStatsResponse {
 
 const API_BASE = '/api';
 
+/**
+ * Cancel all active runs for a player
+ * Useful when reloading during development or recovering from stuck state
+ */
+export async function cancelRuns(playerPubkey: string): Promise<number> {
+  try {
+    const res = await fetch(`${API_BASE}/run/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player_pubkey: playerPubkey }),
+    });
+
+    if (!res.ok) {
+      console.warn('[CancelRuns] Request failed:', res.status);
+      return 0;
+    }
+
+    const data = await res.json();
+    return data.released || 0;
+  } catch (err) {
+    console.warn('[CancelRuns] Error:', err);
+    return 0;
+  }
+}
+
 export async function startRun(playerPubkey: string, discordName: string): Promise<StartRunResponse> {
   const res = await fetch(`${API_BASE}/run/start`, {
     method: 'POST',
@@ -82,10 +107,68 @@ export async function startRun(playerPubkey: string, discordName: string): Promi
   });
 
   if (!res.ok) {
-    throw new Error(`Failed to start run: ${res.status}`);
+    const error = await res.json().catch(() => ({ error: 'Unknown error' }));
+
+    // If rate limited due to too many active runs, cancel them and retry once
+    if (res.status === 429 && error.error?.includes('Too many')) {
+      console.log('[StartRun] Too many active runs, canceling and retrying...');
+      const released = await cancelRuns(playerPubkey);
+      console.log(`[StartRun] Released ${released} runs, retrying...`);
+
+      // Retry the request
+      const retryRes = await fetch(`${API_BASE}/run/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ player_pubkey: playerPubkey, discord_name: discordName }),
+      });
+
+      if (!retryRes.ok) {
+        const retryError = await retryRes.json().catch(() => ({ error: 'Unknown error' }));
+        throw new Error(retryError.error || `Failed to start run: ${retryRes.status}`);
+      }
+
+      return retryRes.json();
+    }
+
+    throw new Error(error.error || `Failed to start run: ${res.status}`);
   }
 
   return res.json();
+}
+
+export interface KeepAliveResponse {
+  active: boolean;
+  error?: string;
+}
+
+/**
+ * Send keep-alive for an active run
+ * Returns false if the run has expired or is not found
+ */
+export async function keepAlive(runId: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/run/keepalive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: runId }),
+    });
+
+    if (res.status === 410) {
+      // Run expired
+      return false;
+    }
+
+    if (!res.ok) {
+      console.warn('[KeepAlive] Request failed:', res.status);
+      return false;
+    }
+
+    const data: KeepAliveResponse = await res.json();
+    return data.active;
+  } catch (err) {
+    console.warn('[KeepAlive] Error:', err);
+    return false;
+  }
 }
 
 export async function submitRun(

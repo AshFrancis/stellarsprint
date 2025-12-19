@@ -7,7 +7,7 @@ import {
   fromFixed,
   Constants,
 } from '@santa-runner/simulation';
-import { startRun, submitRun, getPlayerStats, type ReplayData } from '../api';
+import { startRun, submitRun, getPlayerStats, keepAlive, type ReplayData } from '../api';
 import { getConnectedPubkey, onWalletConnectionChange, isWalletConnected } from '../wallet';
 import { getDiscordName } from '../main';
 
@@ -24,6 +24,7 @@ export class GameScene extends Phaser.Scene {
   private aKey!: Phaser.Input.Keyboard.Key;
   private dKey!: Phaser.Input.Keyboard.Key;
   private sKey!: Phaser.Input.Keyboard.Key;
+  private escKey!: Phaser.Input.Keyboard.Key;
 
   // Graphics
   private playerSprite!: Phaser.GameObjects.Sprite;
@@ -31,10 +32,104 @@ export class GameScene extends Phaser.Scene {
   private platformGraphics!: Phaser.GameObjects.Graphics;
   private backgroundGraphics!: Phaser.GameObjects.Graphics;
   private glowGraphics!: Phaser.GameObjects.Graphics; // Glow effect around Santa
+  private foregroundSnowGraphics!: Phaser.GameObjects.Graphics; // Screen-fixed foreground snow layer
+  private vignetteSprite!: Phaser.GameObjects.Image; // Radial gradient vignette centered on Santa
+  private moonGraphics!: Phaser.GameObjects.Graphics; // Moon layer above vignette
+  private vignetteCanvas!: HTMLCanvasElement; // Canvas for generating gradient texture
   private snowflakes: { x: number; y: number; speed: number; size: number }[] = [];
+  private foregroundSnow: { x: number; y: number; speed: number; size: number; blur: number }[] = []; // Large blurry snow close to camera
+  private goldenTrail: { x: number; y: number; vx: number; vy: number; life: number; size: number }[] = []; // Golden particle trail behind Santa
+  private flickerTime: number = 0; // Time for window flickering animation
   private doubleJumpEffectTicks: number = 0; // Timer for double jump visual effect
   private lastJumpsRemaining: number = 2; // Track previous jumps to detect double jump
   private hotelSignTexts: Phaser.GameObjects.Text[] = [];
+
+  // Jazzy score display
+  private scoreText!: Phaser.GameObjects.Text;
+  private scoreGlow!: Phaser.GameObjects.Text; // Glow layer behind score
+  private pbText!: Phaser.GameObjects.Text; // Personal best display
+  private scoreGraphics!: Phaser.GameObjects.Graphics; // For score effects
+  private lastScoreThreshold: number = 0; // Track last crossed threshold for effects
+  private scorePopScale: number = 1; // Scale for score "pop" animation
+  private scorePulseTimer: number = 0; // Timer for pulsing effects
+  private newPBTimer: number = 0; // Timer for "NEW PB!" celebration
+  private newPBPlayedThisRun: boolean = false; // Only play PB effect once per run
+  private displayedScore: number = 0; // For smooth score counting animation
+
+  // 8-bit sound effects (Web Audio API)
+  private audioContext: AudioContext | null = null;
+  private masterGain: GainNode | null = null;
+  private soundVolume: number = 0.6; // Default 60% volume
+  private soundMuted: boolean = false;
+  private lastLandTime: number = 0; // Prevent land sound spam
+  private wasGrounded: boolean = true; // Track grounded state for landing detection
+  private wasDashing: boolean = false; // Track dash state for sound
+
+  // Reusable input object to avoid allocation every tick
+  private currentInput: Input = { left: false, right: false, jump: false, slide: false };
+
+  // Music playback
+  private musicAudio: HTMLAudioElement | null = null;
+  private musicGain: GainNode | null = null;
+  private readonly musicTracks = [
+    'Christmas Midnight.mp3',
+    'Santas On The Run!.mp3',
+    'Santas Mission.mp3',
+    'Rooftop Parkour.mp3',
+    'Rooftop Jingle.mp3',
+    'Holiday Sprint 2.mp3',
+    'Holiday Sprint 1.mp3',
+    'Jingle Bell Run!.mp3',
+    'Jolly Run.mp3',
+    'Santas Stellar Sprint.mp3',
+    'Synthwave Stellar Sprint (XMAS).mp3',
+    'Sleigh Ride.mp3',
+    'Noel Runner.mp3',
+  ];
+
+  // Static render data - moved to class level to avoid per-frame allocation
+  private readonly skyColors = [0x04040f, 0x060616, 0x0a0f2b, 0x0d1a3a, 0x12234c, 0x0f1a38, 0x0a0f24];
+  private readonly upperGlow = [
+    { color: 0x2b2a5a, alpha: 0.12, y: 0.12 },
+    { color: 0x304d7a, alpha: 0.08, y: 0.2 },
+    { color: 0x402b72, alpha: 0.06, y: 0.28 },
+  ];
+  private readonly starPositions = [
+    { x: 0.1, y: 0.08 }, { x: 0.25, y: 0.12 }, { x: 0.4, y: 0.05 }, { x: 0.55, y: 0.15 },
+    { x: 0.7, y: 0.07 }, { x: 0.85, y: 0.11 }, { x: 0.15, y: 0.22 }, { x: 0.35, y: 0.18 },
+    { x: 0.5, y: 0.25 }, { x: 0.65, y: 0.2 }, { x: 0.8, y: 0.16 }, { x: 0.92, y: 0.23 },
+  ];
+  private readonly dimStars = [
+    { x: 0.05, y: 0.15 }, { x: 0.18, y: 0.06 }, { x: 0.32, y: 0.25 }, { x: 0.48, y: 0.1 },
+    { x: 0.62, y: 0.28 }, { x: 0.78, y: 0.04 }, { x: 0.88, y: 0.18 }, { x: 0.95, y: 0.08 },
+  ];
+  private readonly glowStars = [
+    { x: 0.18, y: 0.32, r: 6 },
+    { x: 0.62, y: 0.18, r: 5 },
+    { x: 0.78, y: 0.3, r: 7 },
+  ];
+  private readonly horizonGlowColors = [
+    { color: 0x2a1a5a, alpha: 0.7 },
+    { color: 0x3a2a8a, alpha: 0.5 },
+    { color: 0x4a3ac6, alpha: 0.35 },
+    { color: 0x6a3aaa, alpha: 0.22 },
+    { color: 0x2a1a4a, alpha: 0.14 },
+  ];
+  private readonly bokehOrbs = [
+    { x: 0.12, y: 0.48, r: 18, color: 0x6aa6ff, a: 0.14 },
+    { x: 0.22, y: 0.52, r: 12, color: 0xff66bb, a: 0.12 },
+    { x: 0.78, y: 0.46, r: 20, color: 0x7ad0ff, a: 0.12 },
+  ];
+  private readonly nearHaze = [
+    { color: 0x77a2ff, alpha: 0.06 },
+    { color: 0xff66bb, alpha: 0.05 },
+  ];
+  private readonly buildingColorPalettes = [
+    { roof: 0x2a3555, body: 0x1a2540, shadow: 0x101828, highlight: 0x3a4a70, brick: 0x1e2d4a, mortar: 0x0a1220, edge: 0x151d30 },
+    { roof: 0x3a2855, body: 0x281a40, shadow: 0x180f28, highlight: 0x4a3570, brick: 0x2d1e4a, mortar: 0x120a20, edge: 0x1d1530 },
+    { roof: 0x2a4555, body: 0x1a3040, shadow: 0x101f28, highlight: 0x3a5a70, brick: 0x1e3a4a, mortar: 0x0a1520, edge: 0x152530 },
+    { roof: 0x3a3055, body: 0x282040, shadow: 0x181428, highlight: 0x4a4070, brick: 0x2d264a, mortar: 0x120e20, edge: 0x1d1a30 },
+  ];
 
   // Hotel sign names and fonts
   private readonly hotelNames = [
@@ -65,6 +160,16 @@ export class GameScene extends Phaser.Scene {
     0x44aaaa, // Emir Daycare - teal
     0x1a1a1a, // Club Ernesto - black
   ];
+
+  // Neon window light colors for atmospheric effect (vibrant cyberpunk-style)
+  private readonly neonWindowColors = [
+    { outer: 0x4a2040, inner: 0x8b3070, bright: 0xcc50a0, highlight: 0xff80c0 }, // Pink/Magenta
+    { outer: 0x203050, inner: 0x3060a0, bright: 0x50a0e0, highlight: 0x80d0ff }, // Cyan/Blue
+    { outer: 0x402050, inner: 0x7030a0, bright: 0xa050e0, highlight: 0xd080ff }, // Purple
+    { outer: 0x204040, inner: 0x308080, bright: 0x50c0c0, highlight: 0x80ffff }, // Teal
+    { outer: 0x4a3520, inner: 0x8b5a30, bright: 0xc07840, highlight: 0xe0a060 }, // Warm Orange (original)
+    { outer: 0x503020, inner: 0xa05030, bright: 0xe07040, highlight: 0xff9060 }, // Warm Red-Orange
+  ];
   private hotelNameCounter: number = 0; // Cycles through hotel names sequentially
   private hotelAssignments: Map<number, number> = new Map(); // Maps platform x to hotel index
   private trainSignTexts: Phaser.GameObjects.Text[] = []; // Text objects for train signs
@@ -89,6 +194,7 @@ export class GameScene extends Phaser.Scene {
   private isDying: boolean = false;
   private isIdle: boolean = true; // Start in idle state on tutorial roof
   private isStarting: boolean = false; // Prevent double-starts during async seed fetch
+  private keepAliveIntervalId: ReturnType<typeof setInterval> | null = null; // Keep-alive interval for active runs
   private deathX: number = 0;
   private deathY: number = 0;
   private deathVelocityX: number = 0;
@@ -168,14 +274,73 @@ export class GameScene extends Phaser.Scene {
     this.aKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.A);
     this.dKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.D);
     this.sKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.S);
+    this.escKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
 
     // Create graphics objects (order matters for layering)
-    // Background -> Buildings -> Glow -> Player (player in front)
+    // Background -> Buildings -> Vignette -> Glow -> Player (player in front)
     this.backgroundGraphics = this.add.graphics();
     this.platformGraphics = this.add.graphics();
+
+    // Create canvas for radial gradient vignette
+    this.vignetteCanvas = document.createElement('canvas');
+    const vignetteSize = Math.max(this.scale.width, this.scale.height) * 2;
+    this.vignetteCanvas.width = vignetteSize;
+    this.vignetteCanvas.height = vignetteSize;
+    this.createVignetteTexture();
+
+    // Create sprite from the vignette texture
+    this.vignetteSprite = this.add.image(0, 0, 'vignette');
+    this.vignetteSprite.setDepth(98);
+    this.vignetteSprite.setBlendMode(Phaser.BlendModes.MULTIPLY);
+
+    // Moon graphics layer - above vignette for brightness
+    this.moonGraphics = this.add.graphics();
+    this.moonGraphics.setDepth(99);
+
     this.glowGraphics = this.add.graphics();
     this.glowGraphics.setDepth(99); // Just below player sprite
     this.glowGraphics.setBlendMode(Phaser.BlendModes.ADD); // Additive blending for glow effect
+
+    // Foreground snow layer - highest depth, screen-fixed coordinates
+    this.foregroundSnowGraphics = this.add.graphics();
+    this.foregroundSnowGraphics.setDepth(150); // Above everything including player
+
+    // Jazzy score display - Phaser text above everything
+    this.scoreGraphics = this.add.graphics();
+    this.scoreGraphics.setDepth(200);
+
+    // Score glow (blur effect behind score)
+    this.scoreGlow = this.add.text(this.scale.width - 20, 20, '0', {
+      fontFamily: '"Press Start 2P", monospace',
+      fontSize: '32px',
+      color: '#ffcc00',
+      stroke: '#ff8800',
+      strokeThickness: 12,
+    });
+    this.scoreGlow.setOrigin(1, 0);
+    this.scoreGlow.setDepth(199);
+    this.scoreGlow.setAlpha(0.4);
+
+    // Main score text
+    this.scoreText = this.add.text(this.scale.width - 20, 20, '0', {
+      fontFamily: '"Press Start 2P", monospace',
+      fontSize: '32px',
+      color: '#ffffff',
+      stroke: '#000000',
+      strokeThickness: 4,
+    });
+    this.scoreText.setOrigin(1, 0);
+    this.scoreText.setDepth(200);
+
+    // Personal best text (smaller, below score)
+    this.pbText = this.add.text(this.scale.width - 20, 75, '', {
+      fontFamily: '"Press Start 2P", monospace',
+      fontSize: '12px',
+      color: '#aaaaaa',
+      padding: { top: 4 },
+    });
+    this.pbText.setOrigin(1, 0);
+    this.pbText.setDepth(200);
 
     // Create Santa walking animation (10 frames, 32x32 each)
     this.anims.create({
@@ -206,7 +371,7 @@ export class GameScene extends Phaser.Scene {
 
     // Stellar logo sprite for moon (will be positioned in drawStellarLogoOnMoon)
     this.stellarLogoSprite = this.add.image(0, 0, 'stellar-logo');
-    this.stellarLogoSprite.setAlpha(0.25); // Subtle opacity
+    this.stellarLogoSprite.setAlpha(0); // Hidden - moon removed
     this.stellarLogoSprite.setDepth(1); // Just above background
 
     // Initialize snowflakes (count will be adjusted by detectQualityLevel)
@@ -217,6 +382,18 @@ export class GameScene extends Phaser.Scene {
         y: Math.random() * this.scale.height,
         speed: 0.5 + Math.random() * 1.5,
         size: 1 + Math.random() * 3,
+      });
+    }
+
+    // Initialize foreground blurry snow (fewer, larger, faster)
+    this.foregroundSnow = [];
+    for (let i = 0; i < 8; i++) {
+      this.foregroundSnow.push({
+        x: Math.random() * this.scale.width,
+        y: Math.random() * this.scale.height,
+        speed: 3 + Math.random() * 4,
+        size: 15 + Math.random() * 25,
+        blur: 0.3 + Math.random() * 0.4, // Alpha for blur effect
       });
     }
 
@@ -244,6 +421,47 @@ export class GameScene extends Phaser.Scene {
       }
     });
 
+    // Handle window resize - reposition UI elements
+    this.scale.on('resize', this.handleResize, this);
+
+    // Create volume control UI
+    this.createVolumeControl();
+  }
+
+  private handleResize(gameSize: Phaser.Structs.Size): void {
+    const width = gameSize.width;
+    const height = gameSize.height;
+
+    // Reposition score text elements to top-right
+    if (this.scoreText) {
+      this.scoreText.setPosition(width - 20, 20);
+    }
+    if (this.scoreGlow) {
+      this.scoreGlow.setPosition(width - 20, 20);
+    }
+    if (this.pbText) {
+      this.pbText.setPosition(width - 20, 75);
+    }
+
+    // Recreate vignette texture for new size
+    if (this.vignetteCanvas) {
+      const vignetteSize = Math.max(width, height) * 2;
+      this.vignetteCanvas.width = vignetteSize;
+      this.vignetteCanvas.height = vignetteSize;
+      this.createVignetteTexture();
+    }
+
+    // Redistribute snowflakes across new width
+    for (const flake of this.snowflakes) {
+      if (flake.x > width) {
+        flake.x = Math.random() * width;
+      }
+    }
+    for (const flake of this.foregroundSnow) {
+      if (flake.x > width) {
+        flake.x = Math.random() * width;
+      }
+    }
   }
 
   private async fetchPlayerStats(): Promise<void> {
@@ -274,6 +492,590 @@ export class GameScene extends Phaser.Scene {
       pbEl.innerHTML = `<span class="pb-label">PB:</span> <span class="pb-value">${this.personalBestAllTime.toLocaleString()}</span> <span class="pb-label">Epoch:</span> <span class="pb-value">${this.personalBestThisEpoch.toLocaleString()}</span>`;
     } else {
       pbEl.innerHTML = '';
+    }
+
+    // Also update Phaser PB text
+    if (this.pbText) {
+      if (this.personalBestAllTime > 0 || this.personalBestThisEpoch > 0) {
+        this.pbText.setText(`PB: ${this.personalBestAllTime.toLocaleString()}`);
+      } else {
+        this.pbText.setText('');
+      }
+    }
+  }
+
+  // Get score color based on threshold
+  private getScoreColor(score: number): { main: string; glow: string; stroke: string } {
+    if (score >= 5000) return { main: '#ff00ff', glow: '#ff00aa', stroke: '#aa00aa' }; // Magenta
+    if (score >= 4000) return { main: '#00ffff', glow: '#00aaff', stroke: '#0088aa' }; // Cyan
+    if (score >= 3000) return { main: '#ff8800', glow: '#ff6600', stroke: '#aa4400' }; // Orange
+    if (score >= 2000) return { main: '#ffff00', glow: '#ffcc00', stroke: '#aa8800' }; // Yellow
+    if (score >= 1000) return { main: '#00ff88', glow: '#00cc66', stroke: '#008844' }; // Green
+    return { main: '#ffffff', glow: '#ffcc00', stroke: '#000000' }; // White (default)
+  }
+
+  // Get threshold for score (every 1000)
+  private getScoreThreshold(score: number): number {
+    return Math.floor(score / 1000) * 1000;
+  }
+
+  private updateScoreDisplay(score: number): void {
+    // Smooth score counting animation
+    const scoreDiff = score - this.displayedScore;
+    if (scoreDiff > 0) {
+      // Count up smoothly
+      this.displayedScore += Math.max(1, Math.ceil(scoreDiff * 0.3));
+      if (this.displayedScore > score) this.displayedScore = score;
+    }
+
+    // Check for new threshold crossing
+    const currentThreshold = this.getScoreThreshold(score);
+    if (currentThreshold > this.lastScoreThreshold && currentThreshold > 0) {
+      this.lastScoreThreshold = currentThreshold;
+      this.scorePopScale = 1.5; // Trigger pop effect
+      this.scorePulseTimer = 30; // Flash for 30 frames
+      this.playSound('milestone');
+    }
+
+    // Check for new personal best (live check during gameplay) - only play once per run
+    const isNewPB = score > this.personalBestAllTime && this.personalBestAllTime > 0;
+    const isNewEpochBest = score > this.personalBestThisEpoch && this.personalBestThisEpoch > 0;
+    if ((isNewPB || isNewEpochBest) && !this.newPBPlayedThisRun && score > 0) {
+      this.newPBTimer = 120; // Celebrate for 120 frames
+      this.newPBPlayedThisRun = true; // Only play once per run
+      this.playSound('newPB');
+    }
+
+    // Animate pop scale back to normal
+    if (this.scorePopScale > 1) {
+      this.scorePopScale = Math.max(1, this.scorePopScale - 0.03);
+    }
+
+    // Decrement timers
+    if (this.scorePulseTimer > 0) this.scorePulseTimer--;
+    if (this.newPBTimer > 0) this.newPBTimer--;
+
+    // Get colors based on score
+    const colors = this.getScoreColor(score);
+
+    // Update score text
+    const displayScore = this.displayedScore.toLocaleString();
+    this.scoreText.setText(displayScore);
+    this.scoreGlow.setText(displayScore);
+
+    // Apply colors
+    this.scoreText.setColor(colors.main);
+    this.scoreText.setStroke(colors.stroke, 4);
+    this.scoreGlow.setColor(colors.glow);
+    this.scoreGlow.setStroke(colors.glow, 12);
+
+    // Apply scale animation
+    this.scoreText.setScale(this.scorePopScale);
+    this.scoreGlow.setScale(this.scorePopScale);
+
+    // Pulse effect when crossing threshold
+    if (this.scorePulseTimer > 0) {
+      const pulse = Math.sin(this.scorePulseTimer * 0.5) * 0.3 + 0.7;
+      this.scoreGlow.setAlpha(pulse);
+    } else {
+      this.scoreGlow.setAlpha(0.4);
+    }
+
+    // Clear score graphics for effects
+    this.scoreGraphics.clear();
+
+    // NEW PB celebration effect
+    if (this.newPBTimer > 0) {
+      // Rainbow cycling for PB celebration
+      const hue = (Date.now() / 10) % 360;
+      const rainbowColor = Phaser.Display.Color.HSLToColor(hue / 360, 1, 0.5).color;
+      this.scoreText.setColor(Phaser.Display.Color.IntegerToColor(rainbowColor).rgba);
+
+      // Draw sparkles around score
+      const scoreX = this.scoreText.x - this.scoreText.width / 2;
+      const scoreY = this.scoreText.y + 16;
+      for (let i = 0; i < 8; i++) {
+        const angle = (Date.now() / 500 + i * Math.PI / 4) % (Math.PI * 2);
+        const radius = 40 + Math.sin(Date.now() / 100 + i) * 10;
+        const sx = scoreX + Math.cos(angle) * radius;
+        const sy = scoreY + Math.sin(angle) * radius * 0.5;
+        const sparkleSize = 3 + Math.sin(Date.now() / 50 + i * 2) * 2;
+
+        this.scoreGraphics.fillStyle(0xffff00, 0.8);
+        this.scoreGraphics.fillCircle(sx, sy, sparkleSize);
+        this.scoreGraphics.fillStyle(0xffffff, 0.5);
+        this.scoreGraphics.fillCircle(sx, sy, sparkleSize * 0.5);
+      }
+
+      // Show "NEW PB!" text
+      if (this.newPBTimer > 60) {
+        this.pbText.setText('NEW PB!');
+        this.pbText.setColor('#ffff00');
+        const pbScale = 1 + Math.sin(Date.now() / 50) * 0.1;
+        this.pbText.setScale(pbScale);
+      } else {
+        // Fade back to normal PB display
+        this.pbText.setScale(1);
+        this.pbText.setColor('#aaaaaa');
+        if (this.personalBestAllTime > 0) {
+          this.pbText.setText(`PB: ${this.personalBestAllTime.toLocaleString()}`);
+        }
+      }
+    } else {
+      this.pbText.setScale(1);
+    }
+
+    // Also update the HTML score display for consistency
+    const scoreEl = document.getElementById('score');
+    if (scoreEl) {
+      scoreEl.textContent = `Score: ${score}`;
+    }
+  }
+
+  // Reset score display state (call when starting new run)
+  private resetScoreDisplay(): void {
+    this.displayedScore = 0;
+    this.lastScoreThreshold = 0;
+    this.scorePopScale = 1;
+    this.scorePulseTimer = 0;
+    this.newPBTimer = 0;
+    this.newPBPlayedThisRun = false;
+    if (this.scoreText) {
+      this.scoreText.setText('0');
+      this.scoreText.setColor('#ffffff');
+      this.scoreText.setScale(1);
+    }
+    if (this.scoreGlow) {
+      this.scoreGlow.setText('0');
+      this.scoreGlow.setAlpha(0.4);
+      this.scoreGlow.setScale(1);
+    }
+    if (this.scoreGraphics) {
+      this.scoreGraphics.clear();
+    }
+  }
+
+  // Initialize audio context (must be called after user interaction)
+  private initAudio(): void {
+    if (!this.audioContext) {
+      this.audioContext = new (window.AudioContext || (window as typeof window & { webkitAudioContext: typeof AudioContext }).webkitAudioContext)();
+      this.masterGain = this.audioContext.createGain();
+      this.masterGain.connect(this.audioContext.destination);
+      this.masterGain.gain.value = this.soundMuted ? 0 : this.soundVolume;
+    }
+  }
+
+  // Set volume (0-1)
+  private setVolume(volume: number): void {
+    this.soundVolume = Math.max(0, Math.min(1, volume));
+    if (this.masterGain && !this.soundMuted) {
+      this.masterGain.gain.value = this.soundVolume;
+    }
+    // Update music volume
+    if (this.musicAudio && !this.soundMuted) {
+      this.musicAudio.volume = this.soundVolume * 0.15;
+    }
+    // Update slider display
+    const fill = document.getElementById('volume-fill');
+    if (fill) fill.style.height = `${this.soundVolume * 100}%`;
+    this.updateVolumeIcon();
+  }
+
+  // Toggle mute
+  private toggleMute(): void {
+    this.soundMuted = !this.soundMuted;
+    if (this.masterGain) {
+      this.masterGain.gain.value = this.soundMuted ? 0 : this.soundVolume;
+    }
+    // Update music volume
+    if (this.musicAudio) {
+      this.musicAudio.volume = this.soundMuted ? 0 : this.soundVolume * 0.15;
+    }
+    this.updateVolumeIcon();
+  }
+
+  // Update volume icon based on state
+  private updateVolumeIcon(): void {
+    const btn = document.getElementById('volume-btn');
+    if (btn) {
+      btn.classList.remove('muted', 'low');
+      if (this.soundMuted || this.soundVolume === 0) {
+        btn.classList.add('muted');
+      } else if (this.soundVolume < 0.5) {
+        btn.classList.add('low');
+      }
+    }
+  }
+
+  // Play random music track with fade in
+  private playMusic(): void {
+    // Stop any existing music
+    this.stopMusic();
+
+    // Pick random track
+    const trackIndex = Math.floor(Math.random() * this.musicTracks.length);
+    const track = this.musicTracks[trackIndex];
+    this.musicAudio = new Audio(`/music/${track}`);
+
+    // Start at 0 volume for fade in
+    const targetVolume = this.soundMuted ? 0 : this.soundVolume * 0.15;
+    this.musicAudio.volume = 0;
+
+    // When track ends, play another random track (if still running)
+    this.musicAudio.addEventListener('ended', () => {
+      if (this.isRunning && !this.isDying) {
+        this.playMusic(); // Play next random track
+      }
+    });
+
+    // Handle errors - try to recover by playing another track
+    this.musicAudio.addEventListener('error', (e) => {
+      console.warn('Music playback error:', e);
+      if (this.isRunning && !this.isDying) {
+        setTimeout(() => this.playMusic(), 500); // Retry with another track
+      }
+    });
+
+    this.musicAudio.play().catch(err => {
+      console.log('Music autoplay blocked:', err);
+    });
+
+    // Fade in over 1 second
+    const audio = this.musicAudio;
+    const startTime = Date.now();
+    const fadeIn = () => {
+      if (!this.musicAudio || this.musicAudio !== audio) return;
+      const elapsed = Date.now() - startTime;
+      const progress = Math.min(1, elapsed / 1000);
+      audio.volume = targetVolume * progress;
+      if (progress < 1) {
+        requestAnimationFrame(fadeIn);
+      }
+    };
+    requestAnimationFrame(fadeIn);
+
+    // Update track info display
+    const trackInfo = document.getElementById('track-info');
+    const trackNumber = document.getElementById('track-number');
+    const trackName = document.getElementById('track-name');
+    if (trackInfo && trackNumber && trackName) {
+      trackInfo.classList.add('visible');
+      trackNumber.textContent = `TRACK ${trackIndex + 1}/${this.musicTracks.length}`;
+      // Remove .mp3 extension for display
+      trackName.textContent = track.replace('.mp3', '');
+    }
+  }
+
+  // Stop music immediately
+  private stopMusic(): void {
+    if (this.musicAudio) {
+      this.musicAudio.pause();
+      this.musicAudio = null;
+    }
+    // Hide track info
+    const trackInfo = document.getElementById('track-info');
+    if (trackInfo) trackInfo.classList.remove('visible');
+  }
+
+  // Fade out music over duration (ms)
+  private fadeOutMusic(duration: number = 1500): void {
+    if (!this.musicAudio) return;
+
+    const audio = this.musicAudio;
+    const startVolume = audio.volume;
+    const startTime = Date.now();
+
+    const fade = () => {
+      const elapsed = Date.now() - startTime;
+      const progress = Math.min(1, elapsed / duration);
+      audio.volume = startVolume * (1 - progress);
+
+      if (progress < 1) {
+        requestAnimationFrame(fade);
+      } else {
+        audio.pause();
+        this.musicAudio = null;
+        // Hide track info
+        const trackInfo = document.getElementById('track-info');
+        if (trackInfo) trackInfo.classList.remove('visible');
+      }
+    };
+
+    requestAnimationFrame(fade);
+  }
+
+  // Create volume control UI
+  private createVolumeControl(): void {
+    // Check if already exists
+    if (document.getElementById('volume-control')) return;
+
+    const container = document.createElement('div');
+    container.id = 'volume-control';
+    container.innerHTML = `
+      <div id="audio-row">
+        <div id="track-info">
+          <span id="track-number"></span>
+          <span id="track-name"></span>
+        </div>
+        <button id="volume-btn" title="Toggle mute">
+          <svg id="volume-icon" width="24" height="24" viewBox="0 0 16 16" style="image-rendering: pixelated;">
+            <rect x="1" y="5" width="3" height="6" fill="currentColor"/>
+            <polygon points="4,5 8,2 8,14 4,11" fill="currentColor"/>
+            <rect x="10" y="4" width="2" height="2" fill="currentColor" class="wave1"/>
+            <rect x="10" y="7" width="2" height="2" fill="currentColor" class="wave1"/>
+            <rect x="10" y="10" width="2" height="2" fill="currentColor" class="wave1"/>
+            <rect x="13" y="3" width="2" height="2" fill="currentColor" class="wave2"/>
+            <rect x="13" y="7" width="2" height="2" fill="currentColor" class="wave2"/>
+            <rect x="13" y="11" width="2" height="2" fill="currentColor" class="wave2"/>
+          </svg>
+        </button>
+      </div>
+      <div id="volume-slider-container">
+        <div id="volume-track">
+          <div id="volume-fill" style="height: 60%"></div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(container);
+
+    // Add styles
+    const style = document.createElement('style');
+    style.textContent = `
+      #volume-control {
+        position: fixed;
+        top: 12px;
+        right: 240px;
+        z-index: 201;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+      }
+      #audio-row {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+      }
+      #volume-btn {
+        width: 36px;
+        height: 36px;
+        border: 2px solid rgba(255, 204, 0, 0.5);
+        background: rgba(0, 0, 0, 0.6);
+        border-radius: 4px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: all 0.15s;
+        color: #fff;
+        flex-shrink: 0;
+      }
+      #volume-btn:hover {
+        background: rgba(0, 0, 0, 0.8);
+        border-color: #ffcc00;
+        color: #ffcc00;
+      }
+      #volume-btn.muted .wave1,
+      #volume-btn.muted .wave2 {
+        display: none;
+      }
+      #volume-btn.low .wave2 {
+        display: none;
+      }
+      #track-info {
+        display: none;
+        flex-direction: column;
+        align-items: flex-end;
+        text-align: right;
+        font-family: "Press Start 2P", monospace;
+        text-shadow: 0 0 8px rgba(255, 204, 0, 0.6), 0 0 16px rgba(255, 136, 0, 0.4);
+      }
+      #track-info.visible {
+        display: flex;
+      }
+      #track-number {
+        font-size: 8px;
+        color: #ffcc00;
+        opacity: 0.8;
+      }
+      #track-name {
+        font-size: 10px;
+        color: #fff;
+        max-width: 180px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #volume-slider-container {
+        position: absolute;
+        top: 42px;
+        right: 0;
+        width: 30px;
+        height: 80px;
+        background: rgba(0, 0, 0, 0.8);
+        border: 2px solid rgba(255, 204, 0, 0.5);
+        border-radius: 4px;
+        padding: 8px 6px;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s;
+      }
+      #volume-control:hover #volume-slider-container {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      #volume-track {
+        width: 100%;
+        height: 100%;
+        background: rgba(255, 255, 255, 0.2);
+        border-radius: 2px;
+        position: relative;
+        cursor: pointer;
+      }
+      #volume-fill {
+        position: absolute;
+        bottom: 0;
+        left: 0;
+        width: 100%;
+        background: linear-gradient(to top, #ffcc00, #ff8800);
+        border-radius: 2px;
+        transition: height 0.1s;
+      }
+    `;
+    document.head.appendChild(style);
+
+    // Event listeners
+    const btn = document.getElementById('volume-btn');
+    const track = document.getElementById('volume-track');
+
+    btn?.addEventListener('click', () => this.toggleMute());
+
+    // Drag to adjust volume
+    let isDragging = false;
+    const updateVolumeFromEvent = (e: MouseEvent) => {
+      if (!track) return;
+      const rect = track.getBoundingClientRect();
+      const y = Math.max(0, Math.min(rect.height, rect.bottom - e.clientY));
+      const volume = y / rect.height;
+      this.soundMuted = false;
+      this.setVolume(volume);
+    };
+
+    track?.addEventListener('mousedown', (e) => {
+      isDragging = true;
+      updateVolumeFromEvent(e);
+    });
+
+    document.addEventListener('mousemove', (e) => {
+      if (isDragging) updateVolumeFromEvent(e);
+    });
+
+    document.addEventListener('mouseup', () => {
+      isDragging = false;
+    });
+  }
+
+  // Play an 8-bit style sound using Web Audio API
+  private playSound(type: 'jump' | 'doubleJump' | 'dash' | 'land' | 'death' | 'milestone' | 'newPB'): void {
+    if (this.soundMuted) return;
+    this.initAudio();
+    if (!this.audioContext || !this.masterGain) return;
+
+    const ctx = this.audioContext;
+    const now = ctx.currentTime;
+
+    // Create oscillator and gain nodes
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.connect(gain);
+    gain.connect(this.masterGain);
+
+    switch (type) {
+      case 'jump':
+        // Quick upward pitch sweep
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(200, now);
+        osc.frequency.exponentialRampToValueAtTime(600, now + 0.1);
+        gain.gain.setValueAtTime(0.05, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+        osc.start(now);
+        osc.stop(now + 0.1);
+        break;
+
+      case 'doubleJump':
+        // Higher pitched jump with wobble
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(400, now);
+        osc.frequency.exponentialRampToValueAtTime(900, now + 0.08);
+        osc.frequency.exponentialRampToValueAtTime(700, now + 0.12);
+        gain.gain.setValueAtTime(0.04, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+        osc.start(now);
+        osc.stop(now + 0.12);
+        break;
+
+      case 'dash':
+        // Whoosh sound - noise-like with pitch drop
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(300, now);
+        osc.frequency.exponentialRampToValueAtTime(100, now + 0.15);
+        gain.gain.setValueAtTime(0.03, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+        osc.start(now);
+        osc.stop(now + 0.15);
+        break;
+
+      case 'land':
+        // Soft thud
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(150, now);
+        osc.frequency.exponentialRampToValueAtTime(60, now + 0.08);
+        gain.gain.setValueAtTime(0.06, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+        osc.start(now);
+        osc.stop(now + 0.08);
+        break;
+
+      case 'death':
+        // Sad descending tone
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(400, now);
+        osc.frequency.exponentialRampToValueAtTime(100, now + 0.4);
+        gain.gain.setValueAtTime(0.05, now);
+        gain.gain.linearRampToValueAtTime(0.03, now + 0.2);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+        osc.start(now);
+        osc.stop(now + 0.4);
+        break;
+
+      case 'milestone':
+        // Cheerful ding - two quick notes
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(523, now); // C5
+        osc.frequency.setValueAtTime(659, now + 0.08); // E5
+        osc.frequency.setValueAtTime(784, now + 0.16); // G5
+        gain.gain.setValueAtTime(0.03, now);
+        gain.gain.setValueAtTime(0.03, now + 0.08);
+        gain.gain.setValueAtTime(0.03, now + 0.16);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+        osc.start(now);
+        osc.stop(now + 0.3);
+        break;
+
+      case 'newPB':
+        // Triumphant fanfare - ascending arpeggio
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(523, now);      // C5
+        osc.frequency.setValueAtTime(659, now + 0.1); // E5
+        osc.frequency.setValueAtTime(784, now + 0.2); // G5
+        osc.frequency.setValueAtTime(1047, now + 0.3); // C6
+        gain.gain.setValueAtTime(0.04, now);
+        gain.gain.setValueAtTime(0.04, now + 0.1);
+        gain.gain.setValueAtTime(0.04, now + 0.2);
+        gain.gain.setValueAtTime(0.05, now + 0.3);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+        osc.start(now);
+        osc.stop(now + 0.5);
+        break;
     }
   }
 
@@ -353,6 +1155,15 @@ export class GameScene extends Phaser.Scene {
     this.isDying = false;
     this.isStarting = false;
     this.hasLeftTutorialRoof = false;
+
+    // Reset score display
+    this.resetScoreDisplay();
+
+    // Clear golden trail particles
+    this.goldenTrail = [];
+
+    // Stop keep-alive if active
+    this.stopKeepAlive();
 
     // Play idle animation
     this.playerSprite.play('santa-idle');
@@ -438,6 +1249,9 @@ export class GameScene extends Phaser.Scene {
       this.inputs = [];
       this.accumulator = 0;
 
+      // Reset score display for new run
+      this.resetScoreDisplay();
+
       // Exit idle state
       this.isIdle = false;
       this.isRunning = true;
@@ -445,6 +1259,12 @@ export class GameScene extends Phaser.Scene {
 
       // Start walking animation
       this.playerSprite.play('santa-walk');
+
+      // Start keep-alive interval (every 10 seconds)
+      this.startKeepAlive();
+
+      // Start music
+      this.playMusic();
 
       console.log(`Started run ${this.runId}`);
     } catch (err) {
@@ -455,6 +1275,48 @@ export class GameScene extends Phaser.Scene {
       }, 1000);
       // Stay in idle state if we can't get a seed
     }
+  }
+
+  /**
+   * Start the keep-alive interval for an active run
+   */
+  private startKeepAlive(): void {
+    this.stopKeepAlive(); // Clear any existing interval
+
+    if (!this.runId || this.runId.startsWith('dev-')) {
+      return; // Don't send keep-alive for dev runs
+    }
+
+    this.keepAliveIntervalId = setInterval(async () => {
+      if (!this.runId || !this.isRunning) {
+        this.stopKeepAlive();
+        return;
+      }
+
+      const isActive = await keepAlive(this.runId);
+      if (!isActive) {
+        console.warn('[KeepAlive] Run expired, resetting to idle');
+        this.handleRunExpired();
+      }
+    }, 10000); // Every 10 seconds
+  }
+
+  /**
+   * Stop the keep-alive interval
+   */
+  private stopKeepAlive(): void {
+    if (this.keepAliveIntervalId !== null) {
+      clearInterval(this.keepAliveIntervalId);
+      this.keepAliveIntervalId = null;
+    }
+  }
+
+  /**
+   * Handle when a run expires (e.g., user tabbed out for too long)
+   */
+  private handleRunExpired(): void {
+    this.stopKeepAlive();
+    this.enterIdleState();
   }
 
   /**
@@ -615,19 +1477,17 @@ export class GameScene extends Phaser.Scene {
     while (this.accumulator >= this.tickMs) {
       this.accumulator -= this.tickMs;
 
-      // Read input
-      const input: Input = {
-        left: this.cursors.left?.isDown || this.aKey.isDown,
-        right: this.cursors.right?.isDown || this.dKey.isDown,
-        jump: this.cursors.up?.isDown || this.spaceKey.isDown || this.wKey.isDown,
-        slide: this.cursors.down?.isDown || this.sKey.isDown,
-      };
+      // Read input (reuse object to avoid allocation)
+      this.currentInput.left = this.cursors.left?.isDown || this.aKey.isDown;
+      this.currentInput.right = this.cursors.right?.isDown || this.dKey.isDown;
+      this.currentInput.jump = this.cursors.up?.isDown || this.spaceKey.isDown || this.wKey.isDown;
+      this.currentInput.slide = this.cursors.down?.isDown || this.sKey.isDown;
 
-      // Record input
-      this.inputs.push(input);
+      // Record input (copy to avoid mutation issues)
+      this.inputs.push({ ...this.currentInput });
 
       // Advance simulation
-      const alive = this.simulation.tick(input);
+      const alive = this.simulation.tick(this.currentInput);
 
       if (!alive) {
         this.startDeathAnimation();
@@ -676,7 +1536,7 @@ export class GameScene extends Phaser.Scene {
    */
   private updateReplayMode(delta: number): void {
     // Allow escape to exit replay early
-    if (this.input.keyboard?.checkDown(this.input.keyboard.addKey('ESC'), 500)) {
+    if (this.escKey.isDown) {
       this.endReplay();
       return;
     }
@@ -1249,6 +2109,9 @@ export class GameScene extends Phaser.Scene {
     this.isRunning = false;
     this.isDying = true;
 
+    // Stop keep-alive since run is ending
+    this.stopKeepAlive();
+
     // Stop walking animation
     this.playerSprite.stop();
 
@@ -1272,6 +2135,22 @@ export class GameScene extends Phaser.Scene {
     // Apply gravity to death fall
     this.deathVelocityY += 1.5;
     this.deathY += this.deathVelocityY * dt;
+
+    // Continue spawning trail during death (while still moving)
+    if (Math.abs(this.deathVelocityX) > 2 || Math.abs(this.deathVelocityY) > 2) {
+      this.goldenTrail.push({
+        x: this.deathX + 14,
+        y: this.deathY + 10,
+        vx: 0,
+        vy: 0,
+        life: 1.0,
+        size: 0,
+      });
+      // Keep max 60 points
+      while (this.goldenTrail.length > 60) {
+        this.goldenTrail.shift();
+      }
+    }
 
     // Check for wall collision BEFORE moving horizontally
     const state = this.simulation.getState();
@@ -1309,8 +2188,8 @@ export class GameScene extends Phaser.Scene {
       this.deathVelocityX *= 0.995;
     }
 
-    // Render with frozen camera
-    this.renderDeath();
+    // Render with frozen camera (render() now handles isDying state)
+    this.render();
 
     // Check if Santa has fallen off screen
     const playerScreenY = this.deathY + (-this.frozenCameraY) + fromFixed(Constants.PLAYER_HEIGHT) / 2;
@@ -1322,70 +2201,221 @@ export class GameScene extends Phaser.Scene {
 
   private render(): void {
     const state = this.simulation.getState();
-    const scrollX = fromFixed(state.scrollX);
+    // Use frozen values when dying, live values otherwise
+    const scrollX = this.isDying ? this.frozenScrollX : fromFixed(state.scrollX);
+    const cameraOffsetY = this.isDying ? -this.frozenCameraY : -this.cameraY;
+
+    // Cache screen dimensions to avoid repeated property access
+    const screenW = this.scale.width;
+    const screenH = this.scale.height;
+
+    // Update flicker time for window animations
+    this.flickerTime += 0.016; // ~60fps
 
     // Player appears at 1/3 screen width
-    const playerScreenX = this.scale.width / 3;
-
-    // Use smoothed camera Y
-    const cameraOffsetY = -this.cameraY;
+    const playerScreenX = screenW / 3;
 
     // Draw retro pixel art background with depth layers
     this.backgroundGraphics.clear();
 
-    // Deep night sky with subtle gradient effect using horizontal bands
-    const skyColors = [0x060610, 0x0a0a16, 0x0e0e1a, 0x12121e, 0x161622];
-    const bandHeight = this.scale.height / skyColors.length;
-    for (let i = 0; i < skyColors.length; i++) {
-      this.backgroundGraphics.fillStyle(skyColors[i]);
-      this.backgroundGraphics.fillRect(0, i * bandHeight, this.scale.width, bandHeight + 1);
+    // Deep night sky with richer blue/purple gradient bands
+    const bandHeight = screenH / this.skyColors.length;
+    for (let i = 0; i < this.skyColors.length; i++) {
+      this.backgroundGraphics.fillStyle(this.skyColors[i]);
+      this.backgroundGraphics.fillRect(0, i * bandHeight, screenW, bandHeight + 1);
+    }
+
+    // Subtle upper-sky glow bands (aurora-ish haze)
+    for (const band of this.upperGlow) {
+      this.backgroundGraphics.fillStyle(band.color, band.alpha);
+      this.backgroundGraphics.fillRect(0, screenH * band.y, screenW, screenH * 0.12);
     }
 
     // Stars - small pixel dots
     this.backgroundGraphics.fillStyle(0xffffff);
-    const starPositions = [
-      { x: 0.1, y: 0.08 }, { x: 0.25, y: 0.12 }, { x: 0.4, y: 0.05 }, { x: 0.55, y: 0.15 },
-      { x: 0.7, y: 0.07 }, { x: 0.85, y: 0.11 }, { x: 0.15, y: 0.22 }, { x: 0.35, y: 0.18 },
-      { x: 0.5, y: 0.25 }, { x: 0.65, y: 0.2 }, { x: 0.8, y: 0.16 }, { x: 0.92, y: 0.23 },
-    ];
-    for (const star of starPositions) {
-      const sx = star.x * this.scale.width;
-      const sy = star.y * this.scale.height;
-      // Pixel-perfect stars (2x2 pixels)
-      this.backgroundGraphics.fillRect(sx, sy, 2, 2);
+    for (const star of this.starPositions) {
+      this.backgroundGraphics.fillRect(star.x * screenW, star.y * screenH, 2, 2);
     }
     // Dimmer stars
     this.backgroundGraphics.fillStyle(0x888899);
-    const dimStars = [
-      { x: 0.05, y: 0.15 }, { x: 0.18, y: 0.06 }, { x: 0.32, y: 0.25 }, { x: 0.48, y: 0.1 },
-      { x: 0.62, y: 0.28 }, { x: 0.78, y: 0.04 }, { x: 0.88, y: 0.18 }, { x: 0.95, y: 0.08 },
-    ];
-    for (const star of dimStars) {
-      this.backgroundGraphics.fillRect(star.x * this.scale.width, star.y * this.scale.height, 1, 1);
+    for (const star of this.dimStars) {
+      this.backgroundGraphics.fillRect(star.x * screenW, star.y * screenH, 1, 1);
     }
 
-    // Moon with retro pixel art style
-    const moonX = this.scale.width - 70;
-    const moonY = 50;
-    // Moon glow (outer rings)
-    this.backgroundGraphics.fillStyle(0x3a3a50);
-    this.backgroundGraphics.fillCircle(moonX, moonY, 45);
-    this.backgroundGraphics.fillStyle(0x4a4a60);
-    this.backgroundGraphics.fillCircle(moonX, moonY, 38);
-    // Moon body
-    this.backgroundGraphics.fillStyle(0xe8e8d0);
-    this.backgroundGraphics.fillCircle(moonX, moonY, 28);
-    // Moon highlight
-    this.backgroundGraphics.fillStyle(0xf5f5e8);
-    this.backgroundGraphics.fillCircle(moonX - 5, moonY - 5, 20);
-    // Subtle Stellar logo on the moon
-    this.drawStellarLogoOnMoon(moonX, moonY);
+    // Larger glow stars for depth
+    for (const star of this.glowStars) {
+      const sx = star.x * screenW;
+      const sy = star.y * screenH;
+      this.backgroundGraphics.fillStyle(0x8aa5ff, 0.15);
+      this.backgroundGraphics.fillCircle(sx, sy, star.r + 6);
+      this.backgroundGraphics.fillStyle(0xcfd8ff, 0.35);
+      this.backgroundGraphics.fillCircle(sx, sy, star.r);
+    }
+
+    // Neon city glow at horizon - stronger gradient for neon ambience
+    const horizonY = screenH * 0.45 + cameraOffsetY * 0.05;
+    const glowHeight = 260;
+    for (let i = 0; i < this.horizonGlowColors.length; i++) {
+      const bandY = horizonY - glowHeight + (i * glowHeight / this.horizonGlowColors.length);
+      const bandH = glowHeight / this.horizonGlowColors.length + 1;
+      this.backgroundGraphics.fillStyle(this.horizonGlowColors[i].color, this.horizonGlowColors[i].alpha);
+      this.backgroundGraphics.fillRect(0, bandY, screenW, bandH);
+    }
+
+    // Blue haze band to soften horizon
+    this.backgroundGraphics.fillStyle(0x4f6bff, 0.12);
+    this.backgroundGraphics.fillRect(0, horizonY - 60, screenW, 160);
+    this.backgroundGraphics.fillStyle(0x7a4cff, 0.08);
+    this.backgroundGraphics.fillRect(0, horizonY - 20, screenW, 120);
+
+    // Distant city mist to make skyline glow
+    this.backgroundGraphics.fillStyle(0x8bb0ff, 0.08);
+    this.backgroundGraphics.fillRect(0, horizonY + 10, screenW, 180);
+
+    // Soft bokeh orbs around skyline
+    for (const orb of this.bokehOrbs) {
+      this.backgroundGraphics.fillStyle(orb.color, orb.a);
+      this.backgroundGraphics.fillCircle(screenW * orb.x, screenH * orb.y, orb.r);
+      this.backgroundGraphics.fillStyle(orb.color, orb.a * 0.6);
+      this.backgroundGraphics.fillCircle(screenW * orb.x, screenH * orb.y, orb.r + 10);
+    }
+
+    // Layer 1: Far distant mountains (smallest, darkest)
+    const far2Parallax = scrollX * 0.008;
+    const far2BaseY = screenH * 0.38 + cameraOffsetY * 0.01;
+    const far2X = -(far2Parallax % 1200);
+    const far2Peaks = [
+      { x: 0.15, h: 0.5 }, { x: 0.35, h: 0.7 }, { x: 0.55, h: 0.55 }, { x: 0.8, h: 0.65 },
+    ];
+    this.drawJaggedMountain(far2X, far2BaseY, far2Peaks, 0x101218, screenW + 300, 3, 111);
+    this.drawMountainLights(far2X, far2BaseY, far2Peaks, screenW + 300, 8, 111, 0.3);
+
+    // Layer 2: Far mountains
+    const farParallax = scrollX * 0.012;
+    const farBaseY = screenH * 0.4 + cameraOffsetY * 0.015;
+    const farX = -(farParallax % 1000);
+    const farPeaks = [
+      { x: 0.1, h: 0.6 }, { x: 0.3, h: 0.85 }, { x: 0.5, h: 0.65 }, { x: 0.7, h: 0.75 }, { x: 0.9, h: 0.5 },
+    ];
+    this.drawJaggedMountain(farX, farBaseY, farPeaks, 0x141620, screenW + 250, 4, 222);
+    this.drawMountainLights(farX, farBaseY, farPeaks, screenW + 250, 12, 222, 0.4);
+
+    // Layer 3: Mid mountains (larger, more detail)
+    const midParallax = scrollX * 0.018;
+    const midBaseY = screenH * 0.42 + cameraOffsetY * 0.025;
+    const midX = -(midParallax % 900);
+    const midPeaks = [
+      { x: 0.2, h: 0.75 }, { x: 0.45, h: 0.95 }, { x: 0.65, h: 0.7 }, { x: 0.85, h: 0.8 },
+    ];
+    this.drawJaggedMountain(midX, midBaseY, midPeaks, 0x181a28, screenW + 200, 5, 333);
+    this.drawMountainLights(midX, midBaseY, midPeaks, screenW + 200, 18, 333, 0.5);
+
+    // Layer 4: Near mountains (closest, most detail)
+    const nearParallax = scrollX * 0.025;
+    const nearBaseY = screenH * 0.44 + cameraOffsetY * 0.035;
+    const nearX = -(nearParallax % 800);
+    const nearPeaks = [
+      { x: 0.15, h: 0.7 }, { x: 0.4, h: 1.0 }, { x: 0.6, h: 0.8 }, { x: 0.8, h: 0.85 },
+    ];
+    this.drawJaggedMountain(nearX, nearBaseY, nearPeaks, 0x1c1e30, screenW + 150, 6, 444);
+    this.drawMountainLights(nearX, nearBaseY, nearPeaks, screenW + 150, 25, 444, 0.6);
+
+    // Low fog in front of mountains
+    this.backgroundGraphics.fillStyle(0x2a2f4f, 0.2);
+    this.backgroundGraphics.fillRect(0, nearBaseY - 30, screenW, 100)
+
+    // Neon radio tower (ovals, triangles, spheres, rectangles)
+    const towerParallax = scrollX * 0.03;
+    const towerX = screenW * 0.14 - (towerParallax % 600);
+    const towerBaseY = screenH * 0.44 + cameraOffsetY * 0.04;
+    const towerHeight = screenH * 0.46;
+    const towerTopY = towerBaseY - towerHeight;
+
+    // Main shaft (rect + inner neon)
+    this.backgroundGraphics.fillStyle(0x222436);
+    this.backgroundGraphics.fillRect(towerX - 7, towerTopY + 20, 14, towerHeight - 10);
+    this.backgroundGraphics.fillStyle(0xff6bb5, 0.85);
+    this.backgroundGraphics.fillRect(towerX - 3, towerTopY + 30, 6, towerHeight - 30);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
+    this.backgroundGraphics.fillRect(towerX - 2, towerTopY + 40, 4, towerHeight * 0.6);
+
+    // Wide deck (oval)
+    const deckY = towerTopY + towerHeight * 0.45;
+    const deckW = 64;
+    const deckH = 22;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.fillEllipse(towerX, deckY, deckW, deckH);
+    this.backgroundGraphics.fillStyle(0x1f2132);
+    this.backgroundGraphics.fillEllipse(towerX, deckY + 3, deckW - 10, deckH - 8);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.85);
+    this.backgroundGraphics.fillRect(towerX - 24, deckY - 2, 48, 4);
+
+    // Lower ring (oval)
+    const lowerRingY = deckY + 18;
+    this.backgroundGraphics.fillStyle(0x2a2c3d);
+    this.backgroundGraphics.fillEllipse(towerX, lowerRingY, 52, 16);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
+    this.backgroundGraphics.fillRect(towerX - 18, lowerRingY - 2, 36, 4);
+
+    // Upper small cap (oval dome)
+    const capY = deckY - 16;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.fillEllipse(towerX, capY, 38, 14);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
+    this.backgroundGraphics.fillRect(towerX - 12, capY - 1, 24, 3);
+
+    // Spire (stacked triangles) + top sphere
+    const spireBaseY = capY - 8;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.beginPath();
+    this.backgroundGraphics.moveTo(towerX - 6, spireBaseY);
+    this.backgroundGraphics.lineTo(towerX + 6, spireBaseY);
+    this.backgroundGraphics.lineTo(towerX + 3, spireBaseY - 16);
+    this.backgroundGraphics.lineTo(towerX - 3, spireBaseY - 16);
+    this.backgroundGraphics.closePath();
+    this.backgroundGraphics.fillPath();
+
+    const spireMidY = spireBaseY - 18;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.beginPath();
+    this.backgroundGraphics.moveTo(towerX - 5, spireMidY);
+    this.backgroundGraphics.lineTo(towerX + 5, spireMidY);
+    this.backgroundGraphics.lineTo(towerX + 2, spireMidY - 12);
+    this.backgroundGraphics.lineTo(towerX - 2, spireMidY - 12);
+    this.backgroundGraphics.closePath();
+    this.backgroundGraphics.fillPath();
+
+    // Spire glow nodes
+    this.backgroundGraphics.fillStyle(0xff7ab5, 0.75);
+    this.backgroundGraphics.fillCircle(towerX, spireBaseY - 6, 3);
+    this.backgroundGraphics.fillStyle(0xff7ab5, 0.6);
+    this.backgroundGraphics.fillCircle(towerX, spireMidY - 6, 2);
+
+    // Top sphere with beacon glow
+    const topSphereY = spireMidY - 12;
+    this.backgroundGraphics.fillStyle(0xff7ab5, 0.9);
+    this.backgroundGraphics.fillCircle(towerX, topSphereY, 4);
+    const beaconBlink = Math.sin(this.flickerTime * 3) > 0;
+    if (beaconBlink) {
+      this.backgroundGraphics.fillStyle(0xff9ccd, 0.35);
+      this.backgroundGraphics.fillCircle(towerX, topSphereY, 10);
+      this.backgroundGraphics.fillStyle(0xffb5dd, 0.2);
+      this.backgroundGraphics.fillCircle(towerX, topSphereY, 16);
+    }
+
+    // Glow column behind tower (cap at beacon height)
+    const glowTopY = topSphereY - 2;
+    const towerGlowHeight = towerBaseY - glowTopY + 40;
+    this.backgroundGraphics.fillStyle(0x5aa6ff, 0.16);
+    this.backgroundGraphics.fillRect(towerX - 26, glowTopY, 52, towerGlowHeight);
+    this.backgroundGraphics.fillStyle(0xff5ab0, 0.12);
+    this.backgroundGraphics.fillRect(towerX - 14, glowTopY + 8, 28, towerGlowHeight - 20);
 
     // FAR background layer - very dark silhouettes (parallax 0.05)
     const farParallaxX = scrollX * 0.05;
     const farSpacing = 400;
-    const farNumBuildings = Math.ceil(this.scale.width / farSpacing) + 3;
-    this.backgroundGraphics.fillStyle(0x15151f);
+    const farNumBuildings = Math.ceil(screenW / farSpacing) + 3;
+    this.backgroundGraphics.fillStyle(0x0c0c14); // Darker for more contrast
     for (let i = 0; i < farNumBuildings; i++) {
       const baseX = i * farSpacing;
       const offsetX = farParallaxX % farSpacing;
@@ -1393,14 +2423,29 @@ export class GameScene extends Phaser.Scene {
       const buildingIndex = Math.floor((farParallaxX + baseX) / farSpacing);
       const buildingHeight = 150 + ((buildingIndex * 47) % 200);
       const buildingWidth = 180 + ((buildingIndex * 29) % 120);
-      const baseY = this.scale.height * 0.45 + cameraOffsetY * 0.05;
+      const baseY = screenH * 0.45 + cameraOffsetY * 0.05;
       this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 800);
     }
+    // Haze in front of far layer (full height, stronger near horizon)
+    const farLayerY = screenH * 0.45 + cameraOffsetY * 0.05;
+    const farHaze = [
+      { color: 0x4b5cff, alpha: 0.04 },
+      { color: 0x6a3aaa, alpha: 0.03 },
+    ];
+    for (const haze of farHaze) {
+      this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
+      this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
+    }
+    // Slightly stronger band centered on horizon
+    this.backgroundGraphics.fillStyle(0x5f7bff, 0.07);
+    this.backgroundGraphics.fillRect(0, farLayerY - 80, screenW, 180);
 
-    // MID background layer - darker silhouettes with slight detail (parallax 0.1)
+    // MID background layer - darker silhouettes with neon window lights (parallax 0.1)
     const midParallaxX = scrollX * 0.1;
     const midSpacing = 300;
-    const midNumBuildings = Math.ceil(this.scale.width / midSpacing) + 3;
+    const midNumBuildings = Math.ceil(screenW / midSpacing) + 3;
+    // Background neon colors (dimmer versions for distance)
+    const bgNeonColors = [0x3a1830, 0x182838, 0x301838, 0x183030, 0x382818, 0x381820];
     for (let i = 0; i < midNumBuildings; i++) {
       const baseX = i * midSpacing;
       const offsetX = midParallaxX % midSpacing;
@@ -1408,21 +2453,93 @@ export class GameScene extends Phaser.Scene {
       const buildingIndex = Math.floor((midParallaxX + baseX) / midSpacing);
       const buildingHeight = 180 + ((buildingIndex * 41) % 250);
       const buildingWidth = 140 + ((buildingIndex * 31) % 100);
-      const baseY = this.scale.height * 0.5 + cameraOffsetY * 0.1;
+      const baseY = screenH * 0.5 + cameraOffsetY * 0.1;
+      const roofY = baseY - buildingHeight;
+
+      // 3D dimensions (same structure as foreground)
+      const midSideWidth = 18;
+      const midTopDepth = 10; // How far the left edge extends UP
+      const midSnowDepth = 10;
+      const midTrailingInset = 25;
+      const frontStartX = buildingX + midSideWidth;
+      const sideTopY = roofY - midTopDepth; // Left edge is HIGHER than right
 
       // Building body
-      this.backgroundGraphics.fillStyle(0x1f1f2a);
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 800);
+      this.backgroundGraphics.fillStyle(0x12121a);
+      this.backgroundGraphics.fillRect(frontStartX, roofY, buildingWidth - midSideWidth, buildingHeight + 800);
 
-      // Simple window grid (dim orange lights) - extend all the way down
-      this.backgroundGraphics.fillStyle(0x4a3520);
-      const midMaxRows = Math.ceil((this.scale.height - (baseY - buildingHeight)) / 40);
+      // Side panel with gradient - diagonal from (buildingX, sideTopY) to (frontStartX, roofY)
+      for (let g = 0; g < 4; g++) {
+        const t = g / 4;
+        const tNext = (g + 1) / 4;
+        const brightness = 0.25 + t * 0.5;
+        const r = Math.floor(0x18 * brightness);
+        const gb = Math.floor(0x20 * brightness);
+        this.backgroundGraphics.fillStyle((r << 16) | (r << 8) | gb);
+        const x1 = buildingX + midSideWidth * t;
+        const x2 = buildingX + midSideWidth * tNext;
+        // Diagonal top: goes from sideTopY (at left) DOWN to roofY (at right)
+        const topY1 = sideTopY + midTopDepth * t;
+        const topY2 = sideTopY + midTopDepth * tNext;
+        this.backgroundGraphics.beginPath();
+        this.backgroundGraphics.moveTo(x1, topY1);
+        this.backgroundGraphics.lineTo(x2, topY2);
+        this.backgroundGraphics.lineTo(x2, baseY + 800);
+        this.backgroundGraphics.lineTo(x1, baseY + 800);
+        this.backgroundGraphics.closePath();
+        this.backgroundGraphics.fillPath();
+      }
+
+      // Snow on leading edge - triangle from main roof corner down to diagonal edge
+      this.backgroundGraphics.fillStyle(0xf0f0f8);
+      this.backgroundGraphics.beginPath();
+      this.backgroundGraphics.moveTo(frontStartX, roofY - midSnowDepth);   // Top-right (meets main roof snow)
+      this.backgroundGraphics.lineTo(frontStartX, roofY);                  // Bottom-right (roof level)
+      this.backgroundGraphics.lineTo(buildingX, sideTopY);                 // Bottom-left (at diagonal edge corner)
+      this.backgroundGraphics.closePath();
+      this.backgroundGraphics.fillPath();
+
+      // Snow on main rooftop
+      this.backgroundGraphics.fillStyle(0xf0f0f8);
+      this.backgroundGraphics.fillRect(frontStartX, roofY - midSnowDepth, buildingWidth - midSideWidth - midTrailingInset, midSnowDepth);
+      // Trailing edge snow (angled inward at top)
+      this.backgroundGraphics.beginPath();
+      this.backgroundGraphics.moveTo(buildingX + buildingWidth - midTrailingInset, roofY - midSnowDepth);
+      this.backgroundGraphics.lineTo(buildingX + buildingWidth, roofY);
+      this.backgroundGraphics.lineTo(buildingX + buildingWidth - midTrailingInset, roofY);
+      this.backgroundGraphics.closePath();
+      this.backgroundGraphics.fillPath();
+
+      // Window grid with varied neon colors and flickering
+      const midMaxRows = Math.ceil((screenH - (baseY - buildingHeight)) / 40);
       for (let wy = 0; wy < midMaxRows; wy++) {
         for (let wx = 0; wx < buildingWidth / 35; wx++) {
           const windowX = buildingX + 15 + wx * 35;
-          // Skip windows that extend past building edge
           if (windowX + 12 > buildingX + buildingWidth - 10) continue;
-          if ((buildingIndex + wx + wy) % 3 !== 0) { // Some windows dark
+          if ((buildingIndex + wx + wy) % 3 !== 0) {
+            // Pick neon color with flicker effect (1 in 4 windows flicker)
+            const colorIdx = (buildingIndex + wx * 3 + wy * 7) % bgNeonColors.length;
+            let color = bgNeonColors[colorIdx];
+            const flickerSeed = (buildingIndex * 17 + wx * 31 + wy * 47) % 100;
+            if (flickerSeed % 4 === 0) {
+              // Smooth flicker - brighter range for dim background windows
+              const phase = flickerSeed * 0.5;
+              const flicker = 0.4 + 0.6 * Math.sin(this.flickerTime * 0.4 + phase);
+              // Boost the color brightness when flickering up
+              const boost = 1.0 + flicker * 0.5;
+              const r = Math.min(255, Math.floor(((color >> 16) & 0xff) * boost));
+              const g = Math.min(255, Math.floor(((color >> 8) & 0xff) * boost));
+              const b = Math.min(255, Math.floor((color & 0xff) * boost));
+              color = (r << 16) | (g << 8) | b;
+            }
+            // Window glow bloom
+            this.backgroundGraphics.fillStyle(color, 0.18);
+            this.backgroundGraphics.fillRect(
+              windowX - 2,
+              baseY - buildingHeight + 18 + wy * 40,
+              16, 20
+            );
+            this.backgroundGraphics.fillStyle(color);
             this.backgroundGraphics.fillRect(
               windowX,
               baseY - buildingHeight + 20 + wy * 40,
@@ -1432,11 +2549,25 @@ export class GameScene extends Phaser.Scene {
         }
       }
     }
+    // Haze in front of mid layer (full height, stronger near horizon)
+    const midLayerY = screenH * 0.5 + cameraOffsetY * 0.1;
+    const midHaze = [
+      { color: 0x5f7bff, alpha: 0.05 },
+      { color: 0x7a4cff, alpha: 0.04 },
+    ];
+    for (const haze of midHaze) {
+      this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
+      this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
+    }
+    this.backgroundGraphics.fillStyle(0x7a4cff, 0.09);
+    this.backgroundGraphics.fillRect(0, midLayerY - 90, screenW, 200);
 
-    // NEAR background layer - more detailed silhouettes (parallax 0.15)
+    // NEAR background layer - more detailed silhouettes with brighter neon (parallax 0.15)
     const nearParallaxX = scrollX * 0.15;
     const nearSpacing = 250;
-    const nearNumBuildings = Math.ceil(this.scale.width / nearSpacing) + 3;
+    const nearNumBuildings = Math.ceil(screenW / nearSpacing) + 3;
+    // Brighter neon colors for near layer
+    const nearNeonColors = [0x5a2850, 0x284058, 0x482858, 0x285048, 0x584028, 0x582830];
     for (let i = 0; i < nearNumBuildings; i++) {
       const baseX = i * nearSpacing;
       const offsetX = nearParallaxX % nearSpacing;
@@ -1444,25 +2575,97 @@ export class GameScene extends Phaser.Scene {
       const buildingIndex = Math.floor((nearParallaxX + baseX) / nearSpacing);
       const buildingHeight = 200 + ((buildingIndex * 37) % 280);
       const buildingWidth = 120 + ((buildingIndex * 23) % 80);
-      const baseY = this.scale.height * 0.55 + cameraOffsetY * 0.15;
+      const baseY = screenH * 0.55 + cameraOffsetY * 0.15;
+      const nearRoofY = baseY - buildingHeight;
 
-      // Building shadow (left side)
-      this.backgroundGraphics.fillStyle(0x1a1a25);
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, 15, buildingHeight + 800);
+      // 3D dimensions (same structure as foreground)
+      const nearSideWidth = 22;
+      const nearTopDepth = 12; // How far the left edge extends UP
+      const nearSnowDepth = 12;
+      const nearTrailingInset = 30;
+      const nearFrontStartX = buildingX + nearSideWidth;
+      const nearSideTopY = nearRoofY - nearTopDepth; // Left edge is HIGHER than right
 
       // Building body
-      this.backgroundGraphics.fillStyle(0x252530);
-      this.backgroundGraphics.fillRect(buildingX + 15, baseY - buildingHeight, buildingWidth - 15, buildingHeight + 800);
+      this.backgroundGraphics.fillStyle(0x161620);
+      this.backgroundGraphics.fillRect(nearFrontStartX, nearRoofY, buildingWidth - nearSideWidth, buildingHeight + 800);
 
-      // Window grid (warmer orange) - extend all the way down
-      const nearMaxRows = Math.ceil((this.scale.height - (baseY - buildingHeight)) / 35);
+      // Side panel with gradient - diagonal from (buildingX, nearSideTopY) to (nearFrontStartX, nearRoofY)
+      for (let g = 0; g < 4; g++) {
+        const t = g / 4;
+        const tNext = (g + 1) / 4;
+        const brightness = 0.25 + t * 0.5;
+        const r = Math.floor(0x1c * brightness);
+        const gb = Math.floor(0x24 * brightness);
+        this.backgroundGraphics.fillStyle((r << 16) | (r << 8) | gb);
+        const x1 = buildingX + nearSideWidth * t;
+        const x2 = buildingX + nearSideWidth * tNext;
+        // Diagonal top: goes from nearSideTopY (at left) DOWN to nearRoofY (at right)
+        const topY1 = nearSideTopY + nearTopDepth * t;
+        const topY2 = nearSideTopY + nearTopDepth * tNext;
+        this.backgroundGraphics.beginPath();
+        this.backgroundGraphics.moveTo(x1, topY1);
+        this.backgroundGraphics.lineTo(x2, topY2);
+        this.backgroundGraphics.lineTo(x2, baseY + 800);
+        this.backgroundGraphics.lineTo(x1, baseY + 800);
+        this.backgroundGraphics.closePath();
+        this.backgroundGraphics.fillPath();
+      }
+
+      // Snow on leading edge - triangle from main roof corner down to diagonal edge
+      this.backgroundGraphics.fillStyle(0xf8f8ff);
+      this.backgroundGraphics.beginPath();
+      this.backgroundGraphics.moveTo(nearFrontStartX, nearRoofY - nearSnowDepth); // Top-right (meets main roof snow)
+      this.backgroundGraphics.lineTo(nearFrontStartX, nearRoofY);                  // Bottom-right (roof level)
+      this.backgroundGraphics.lineTo(buildingX, nearSideTopY);                     // Bottom-left (at diagonal edge corner)
+      this.backgroundGraphics.closePath();
+      this.backgroundGraphics.fillPath();
+
+      // Snow on main rooftop
+      this.backgroundGraphics.fillStyle(0xf8f8ff);
+      this.backgroundGraphics.fillRect(nearFrontStartX, nearRoofY - nearSnowDepth, buildingWidth - nearSideWidth - nearTrailingInset, nearSnowDepth);
+      // Trailing edge snow (angled inward at top)
+      this.backgroundGraphics.beginPath();
+      this.backgroundGraphics.moveTo(buildingX + buildingWidth - nearTrailingInset, nearRoofY - nearSnowDepth);
+      this.backgroundGraphics.lineTo(buildingX + buildingWidth, nearRoofY);
+      this.backgroundGraphics.lineTo(buildingX + buildingWidth - nearTrailingInset, nearRoofY);
+      this.backgroundGraphics.closePath();
+      this.backgroundGraphics.fillPath();
+
+      // Window grid with varied neon colors and flickering
+      const nearMaxRows = Math.ceil((screenH - (baseY - buildingHeight)) / 35);
       for (let wy = 0; wy < nearMaxRows; wy++) {
         for (let wx = 0; wx < (buildingWidth - 30) / 30; wx++) {
           const windowX = buildingX + 25 + wx * 30;
-          // Skip windows that extend past building edge
           if (windowX + 14 > buildingX + buildingWidth - 10) continue;
           const lit = (buildingIndex + wx + wy * 2) % 4 !== 0;
-          this.backgroundGraphics.fillStyle(lit ? 0x6b4420 : 0x1a1a25);
+          if (lit) {
+            // Pick neon color with flicker effect (1 in 4 windows flicker)
+            const colorIdx = (buildingIndex + wx * 5 + wy * 11) % nearNeonColors.length;
+            let color = nearNeonColors[colorIdx];
+            const flickerSeed = (buildingIndex * 23 + wx * 41 + wy * 59) % 100;
+            if (flickerSeed % 4 === 0) {
+              // Smooth flicker - brighter range for dim background windows
+              const phase = flickerSeed * 0.5;
+              const flicker = 0.4 + 0.6 * Math.sin(this.flickerTime * 0.4 + phase);
+              // Boost the color brightness when flickering up
+              const boost = 1.0 + flicker * 0.5;
+              const r = Math.min(255, Math.floor(((color >> 16) & 0xff) * boost));
+              const g = Math.min(255, Math.floor(((color >> 8) & 0xff) * boost));
+              const b = Math.min(255, Math.floor((color & 0xff) * boost));
+              color = (r << 16) | (g << 8) | b;
+            }
+            // Window glow bloom
+            this.backgroundGraphics.fillStyle(color, 0.25);
+            this.backgroundGraphics.fillRect(
+              windowX - 3,
+              baseY - buildingHeight + 12 + wy * 35,
+              20, 24
+            );
+            this.backgroundGraphics.fillStyle(color);
+          } else {
+            this.backgroundGraphics.fillStyle(0x0a0a12);
+          }
           this.backgroundGraphics.fillRect(
             windowX,
             baseY - buildingHeight + 15 + wy * 35,
@@ -1471,6 +2674,14 @@ export class GameScene extends Phaser.Scene {
         }
       }
     }
+    // Haze in front of near layer (separates from foreground)
+    const nearLayerY = screenH * 0.55 + cameraOffsetY * 0.15;
+    for (const haze of this.nearHaze) {
+      this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
+      this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
+    }
+    this.backgroundGraphics.fillStyle(0x77a2ff, 0.1);
+    this.backgroundGraphics.fillRect(0, nearLayerY - 100, screenW, 230);
 
     // Update and draw snowflakes (pixel-style squares instead of circles)
     // Snow blows left relative to Santa's speed (appears to rush past as he runs)
@@ -1483,12 +2694,12 @@ export class GameScene extends Phaser.Scene {
       // Move snow left based on Santa's horizontal speed, plus gentle drift
       flake.x -= snowHorizontalSpeed + Math.sin(flake.y * 0.01) * 0.3;
 
-      if (flake.y > this.scale.height) {
+      if (flake.y > screenH) {
         flake.y = -5;
-        flake.x = Math.random() * this.scale.width;
+        flake.x = Math.random() * screenW;
       }
-      if (flake.x < 0) flake.x = this.scale.width;
-      if (flake.x > this.scale.width) flake.x = 0;
+      if (flake.x < 0) flake.x = screenW;
+      if (flake.x > screenW) flake.x = 0;
 
       // Pixel-style snowflakes (squares)
       // Use same parallax as near background layer (0.15) so snow sits in that depth layer
@@ -1497,14 +2708,25 @@ export class GameScene extends Phaser.Scene {
       this.backgroundGraphics.fillRect(Math.floor(flake.x), Math.floor(flake.y + cameraOffsetY * 0.15), size, size);
     }
 
-    // Player world position
-    const playerWorldY = fromFixed(state.player.y);
+    // Player position calculation
     const playerHeight = fromFixed(Constants.PLAYER_HEIGHT);
     const playerWidth = fromFixed(Constants.PLAYER_WIDTH);
+    const santaYOffset = 11; // Move Santa down slightly for visual alignment with rooftops
 
-    // Player screen position - sprite center should be at left edge + half width
-    const playerSpriteX = playerScreenX + playerWidth / 2;
-    const playerSpriteY = playerWorldY + cameraOffsetY + playerHeight / 2;
+    let playerSpriteX: number;
+    let playerSpriteY: number;
+
+    if (this.isDying) {
+      // Death animation - use falling death position
+      const playerDeathScreenX = this.deathX - this.frozenScrollX + playerScreenX - fromFixed(Constants.PLAYER_START_X);
+      playerSpriteX = playerDeathScreenX + playerWidth / 2;
+      playerSpriteY = this.deathY + cameraOffsetY + playerHeight / 2 + santaYOffset;
+    } else {
+      // Normal gameplay - use simulation position
+      const playerWorldY = fromFixed(state.player.y);
+      playerSpriteX = playerScreenX + playerWidth / 2;
+      playerSpriteY = playerWorldY + cameraOffsetY + playerHeight / 2 + santaYOffset;
+    }
     this.playerSprite.setPosition(playerSpriteX, playerSpriteY);
 
     // Flip Santa to face left briefly when slowdown starts (visual cue)
@@ -1516,18 +2738,35 @@ export class GameScene extends Phaser.Scene {
       this.playerSprite.setScale(spriteScale, spriteScale); // Normal facing right
     }
 
-    // Draw warm glow effect around Santa
+    // Clear glow graphics (no longer drawing Santa glow)
     this.glowGraphics.clear();
-    this.drawSantaGlow(playerSpriteX, playerSpriteY);
+
+    // Clear moon graphics (no longer drawing moon)
+    this.moonGraphics.clear();
+
+    // Position vignette overlay centered on Santa
+    this.updateVignettePosition(playerSpriteX, playerSpriteY);
 
     // Draw speed lines when dashing
     if (state.player.isDashing) {
       this.drawSpeedLines(playerSpriteX, playerSpriteY, state.player.dashTicks);
+      // Play dash sound when dash starts
+      if (!this.wasDashing) {
+        this.playSound('dash');
+      }
     }
+    this.wasDashing = state.player.isDashing;
 
-    // Detect double jump (jumpsRemaining went from 1 to 0)
-    if (state.player.jumpsRemaining === 0 && this.lastJumpsRemaining === 1) {
-      this.doubleJumpEffectTicks = 15; // Show effect for ~0.125 seconds
+    // Detect jumps and play sounds
+    if (state.player.jumpsRemaining < this.lastJumpsRemaining) {
+      if (state.player.jumpsRemaining === 1 && this.lastJumpsRemaining === 2) {
+        // First jump
+        this.playSound('jump');
+      } else if (state.player.jumpsRemaining === 0 && this.lastJumpsRemaining === 1) {
+        // Double jump
+        this.playSound('doubleJump');
+        this.doubleJumpEffectTicks = 15; // Show effect for ~0.125 seconds
+      }
     }
     this.lastJumpsRemaining = state.player.jumpsRemaining;
 
@@ -1565,14 +2804,6 @@ export class GameScene extends Phaser.Scene {
     }
     let tutorialSignIndex = 0;
 
-    // Retro pixel art color palettes - darker, more saturated with highlight/shadow variants
-    const colorPalettes = [
-      { roof: 0x6b3a3a, body: 0x8b4545, shadow: 0x4a2525, highlight: 0xa55555, brick: 0x732d2d, mortar: 0x3d1c1c }, // Red brick
-      { roof: 0x3a4a6b, body: 0x455580, shadow: 0x252d4a, highlight: 0x5565a0, brick: 0x2d3d73, mortar: 0x1c2540 }, // Blue brick
-      { roof: 0x4a3a6b, body: 0x554580, shadow: 0x2d254a, highlight: 0x6555a0, brick: 0x3d2d73, mortar: 0x251c40 }, // Purple brick
-      { roof: 0x3a5a4a, body: 0x456050, shadow: 0x253a2d, highlight: 0x558065, brick: 0x2d4a3d, mortar: 0x1c3025 }, // Green brick
-    ];
-
     for (const platform of state.platforms) {
       const px = fromFixed(platform.x) - scrollX + playerScreenX - fromFixed(Constants.PLAYER_START_X);
       const py = fromFixed(platform.y) + cameraOffsetY;
@@ -1580,14 +2811,14 @@ export class GameScene extends Phaser.Scene {
 
       // Skip platforms that are completely off screen (with margin for billboards)
       const margin = 500; // Extra margin for tall structures like billboards
-      if (px + pw < -margin || px > this.scale.width + margin) {
+      if (px + pw < -margin || px > screenW + margin) {
         continue;
       }
 
       const worldX = fromFixed(platform.x); // World position for consistent window appearance
       const buildingType = platform.buildingType || 'standard';
       const colorIndex = platform.colorIndex || 0;
-      const colors = colorPalettes[colorIndex % colorPalettes.length];
+      const colors = this.buildingColorPalettes[colorIndex % this.buildingColorPalettes.length];
 
       if (buildingType === 'train') {
         // Train car with Merry Christmas sign
@@ -1608,9 +2839,6 @@ export class GameScene extends Phaser.Scene {
       } else if (buildingType === 'clocktower') {
         // Clock tower with spire
         this.drawClockTower(px, py, pw, buildingHeight, colors, worldX);
-      } else if (buildingType === 'townhouse') {
-        // Townhouse with peaked roof
-        this.drawTownhouse(px, py, pw, buildingHeight, colors, worldX);
       } else if (buildingType === 'hotel') {
         // Hotel with sign - assign sequential names, remember assignment by platform x
         let hotelIndex = this.hotelAssignments.get(worldX);
@@ -1632,11 +2860,160 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    // Update score display
-    const scoreEl = document.getElementById('score');
-    if (scoreEl) {
-      scoreEl.textContent = `Score: ${state.score}`;
+    // Spawn golden ray trail behind Santa (only when running, not idle)
+    // Store in WORLD coordinates so trail follows Santa's actual path
+    const trailVx = fromFixed(state.player.vx);
+    const trailVy = Math.abs(fromFixed(state.player.vy));
+    const trailWorldX = fromFixed(state.player.x);
+    const trailWorldY = fromFixed(state.player.y);
+    // Show trail when moving horizontally OR falling/jumping (not just idle)
+    if (!this.isIdle && (trailVx > 2 || trailVy > 2)) {
+      // Add point every frame for smooth trail (spawn 14px inside Santa)
+      this.goldenTrail.push({
+        x: trailWorldX + 14,
+        y: trailWorldY + 10,
+        vx: 0,
+        vy: 0,
+        life: 1.0,
+        size: 0,
+      });
+      // Limit trail length
+      while (this.goldenTrail.length > 60) {
+        this.goldenTrail.shift();
+      }
     }
+
+    // Update trail points
+    for (let i = this.goldenTrail.length - 1; i >= 0; i--) {
+      this.goldenTrail[i].life -= 0.018;
+      if (this.goldenTrail[i].life <= 0) {
+        this.goldenTrail.splice(i, 1);
+      }
+    }
+
+    // Draw golden ray as smooth curve
+    if (this.goldenTrail.length >= 4) {
+      // Store both world and screen coords for stable particle positioning
+      const trailPoints: { wx: number; wy: number; sx: number; sy: number; life: number }[] = [];
+      for (const p of this.goldenTrail) {
+        const screenX = p.x - scrollX + playerScreenX - fromFixed(Constants.PLAYER_START_X);
+        const screenY = p.y + cameraOffsetY + playerHeight / 2 + 11;
+        trailPoints.push({ wx: p.x, wy: p.y, sx: screenX, sy: screenY, life: p.life });
+      }
+
+      // Draw smooth curve using Catmull-Rom interpolation
+      if (trailPoints.length >= 4) {
+        const smoothPoints: { wx: number; wy: number; sx: number; sy: number; life: number }[] = [];
+
+        // Interpolate between points for smoothness
+        for (let i = 0; i < trailPoints.length - 1; i++) {
+          const p0 = trailPoints[Math.max(0, i - 1)];
+          const p1 = trailPoints[i];
+          const p2 = trailPoints[Math.min(trailPoints.length - 1, i + 1)];
+          const p3 = trailPoints[Math.min(trailPoints.length - 1, i + 2)];
+
+          // Add interpolated points
+          for (let t = 0; t < 1; t += 0.25) {
+            const t2 = t * t;
+            const t3 = t2 * t;
+            const wx = 0.5 * ((2 * p1.wx) + (-p0.wx + p2.wx) * t + (2 * p0.wx - 5 * p1.wx + 4 * p2.wx - p3.wx) * t2 + (-p0.wx + 3 * p1.wx - 3 * p2.wx + p3.wx) * t3);
+            const wy = 0.5 * ((2 * p1.wy) + (-p0.wy + p2.wy) * t + (2 * p0.wy - 5 * p1.wy + 4 * p2.wy - p3.wy) * t2 + (-p0.wy + 3 * p1.wy - 3 * p2.wy + p3.wy) * t3);
+            const sx = 0.5 * ((2 * p1.sx) + (-p0.sx + p2.sx) * t + (2 * p0.sx - 5 * p1.sx + 4 * p2.sx - p3.sx) * t2 + (-p0.sx + 3 * p1.sx - 3 * p2.sx + p3.sx) * t3);
+            const sy = 0.5 * ((2 * p1.sy) + (-p0.sy + p2.sy) * t + (2 * p0.sy - 5 * p1.sy + 4 * p2.sy - p3.sy) * t2 + (-p0.sy + 3 * p1.sy - 3 * p2.sy + p3.sy) * t3);
+            const life = p1.life + (p2.life - p1.life) * t;
+            smoothPoints.push({ wx, wy, sx, sy, life });
+          }
+        }
+
+        // Draw the smoothed ray
+        for (let i = 0; i < smoothPoints.length - 1; i++) {
+          const p1 = smoothPoints[i];
+          const p2 = smoothPoints[i + 1];
+
+          // Skip if off screen
+          if (p1.sx < -50 && p2.sx < -50) continue;
+          if (p1.sx > screenW + 50 && p2.sx > screenW + 50) continue;
+
+          const progress = i / smoothPoints.length;
+          const alpha = Math.min(p1.life, p2.life) * 0.5;
+          const thickness = 3 + progress * 10;
+
+          // Outer glow - orange
+          this.platformGraphics.lineStyle(thickness + 8, 0xff6600, alpha * 0.15);
+          this.platformGraphics.lineBetween(p1.sx, p1.sy, p2.sx, p2.sy);
+          // Mid layer - bright orange
+          this.platformGraphics.lineStyle(thickness + 3, 0xff8833, alpha * 0.35);
+          this.platformGraphics.lineBetween(p1.sx, p1.sy, p2.sx, p2.sy);
+          // Bright center - golden yellow
+          this.platformGraphics.lineStyle(thickness, 0xffcc55, alpha * 0.6);
+          this.platformGraphics.lineBetween(p1.sx, p1.sy, p2.sx, p2.sy);
+
+          // Gentle spaced-out particles - use WORLD coords for stable seed
+          const seed = Math.floor(p1.wx * 0.05 + p1.wy * 0.03);
+          if (i % 10 === (seed % 10) && alpha > 0.15) {
+            const particleSize = 2 + progress * 3;
+            // Pseudo-random vertical offset - use coarse grid for stability
+            const gridX = Math.floor(p1.wx / 20);
+            const gridY = Math.floor(p1.wy / 20);
+            const hash = ((gridX * 73856093) ^ (gridY * 19349663)) >>> 0;
+            const yOffset = ((hash % 50) - 25);
+            // Particles drift left as they age (older = further left)
+            const age = 1.0 - progress; // 0 at head, 1 at tail
+            const leftDrift = age * 25;
+            const px = p1.sx - leftDrift;
+            const py = p1.sy + yOffset;
+            // Outer glow
+            this.platformGraphics.fillStyle(0xff6600, alpha * 0.3);
+            this.platformGraphics.fillCircle(px, py, particleSize + 4);
+            // Core
+            this.platformGraphics.fillStyle(0xffaa44, alpha * 0.5);
+            this.platformGraphics.fillCircle(px, py, particleSize + 1);
+            // Bright center
+            this.platformGraphics.fillStyle(0xffffcc, alpha * 0.7);
+            this.platformGraphics.fillCircle(px, py, particleSize * 0.5);
+          }
+        }
+        this.platformGraphics.lineStyle(0, 0);
+      }
+    }
+
+    // Draw Santa's shadow on the ground
+    // Find the ground Y (use player's grounded state to determine shadow position)
+    const playerBottom = fromFixed(state.player.y) + playerHeight;
+    const groundY = playerBottom + cameraOffsetY + 10; // Where Santa's feet would touch ground (offset for visual alignment)
+    this.drawSantaShadow(playerSpriteX, playerSpriteY, groundY);
+
+    // Draw foreground blurry snow (large, soft particles close to camera for depth)
+    // Screen-fixed - doesn't move with camera
+    this.foregroundSnowGraphics.clear();
+    for (const flake of this.foregroundSnow) {
+      flake.y += flake.speed;
+      flake.x -= snowHorizontalSpeed * 1.5 + Math.sin(flake.y * 0.005) * 0.5;
+
+      if (flake.y > screenH + 50) {
+        flake.y = -flake.size;
+        flake.x = Math.random() * screenW;
+      }
+      if (flake.x < -flake.size) flake.x = screenW + flake.size;
+      if (flake.x > screenW + flake.size) flake.x = -flake.size;
+
+      // Pure screen coordinates - no camera offset
+      const cx = Math.floor(flake.x);
+      const cy = Math.floor(flake.y);
+      const size = flake.size;
+      // Outer soft glow
+      this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.3);
+      this.foregroundSnowGraphics.fillCircle(cx, cy, size);
+      // Middle layer
+      this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.5);
+      this.foregroundSnowGraphics.fillCircle(cx, cy, size * 0.7);
+      // Inner bright core
+      this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.8);
+      this.foregroundSnowGraphics.fillCircle(cx, cy, size * 0.4);
+    }
+
+    // Update jazzy score display
+    this.updateScoreDisplay(state.score);
 
     // Update debug panel
     const debugEl = document.getElementById('debug-panel');
@@ -1657,255 +3034,17 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  private renderDeath(): void {
-    const state = this.simulation.getState();
-    const scrollX = this.frozenScrollX;
+  // NOTE: renderDeath() was removed - render() now handles both normal and death states
+  // by checking this.isDying and using frozenScrollX/frozenCameraY when true
 
-    // Player appears at 1/3 screen width
-    const playerScreenX = this.scale.width / 3;
-
-    // Use frozen camera Y
-    const cameraOffsetY = -this.frozenCameraY;
-
-    // Draw retro pixel art background with depth layers (same as main render)
-    this.backgroundGraphics.clear();
-
-    // Deep night sky with subtle gradient effect using horizontal bands
-    const skyColors = [0x060610, 0x0a0a16, 0x0e0e1a, 0x12121e, 0x161622];
-    const bandHeight = this.scale.height / skyColors.length;
-    for (let i = 0; i < skyColors.length; i++) {
-      this.backgroundGraphics.fillStyle(skyColors[i]);
-      this.backgroundGraphics.fillRect(0, i * bandHeight, this.scale.width, bandHeight + 1);
-    }
-
-    // Stars - small pixel dots
-    this.backgroundGraphics.fillStyle(0xffffff);
-    const starPositions = [
-      { x: 0.1, y: 0.08 }, { x: 0.25, y: 0.12 }, { x: 0.4, y: 0.05 }, { x: 0.55, y: 0.15 },
-      { x: 0.7, y: 0.07 }, { x: 0.85, y: 0.11 }, { x: 0.15, y: 0.22 }, { x: 0.35, y: 0.18 },
-      { x: 0.5, y: 0.25 }, { x: 0.65, y: 0.2 }, { x: 0.8, y: 0.16 }, { x: 0.92, y: 0.23 },
-    ];
-    for (const star of starPositions) {
-      const sx = star.x * this.scale.width;
-      const sy = star.y * this.scale.height;
-      this.backgroundGraphics.fillRect(sx, sy, 2, 2);
-    }
-    // Dimmer stars
-    this.backgroundGraphics.fillStyle(0x888899);
-    const dimStars = [
-      { x: 0.05, y: 0.15 }, { x: 0.18, y: 0.06 }, { x: 0.32, y: 0.25 }, { x: 0.48, y: 0.1 },
-      { x: 0.62, y: 0.28 }, { x: 0.78, y: 0.04 }, { x: 0.88, y: 0.18 }, { x: 0.95, y: 0.08 },
-    ];
-    for (const star of dimStars) {
-      this.backgroundGraphics.fillRect(star.x * this.scale.width, star.y * this.scale.height, 1, 1);
-    }
-
-    // Moon with retro pixel art style
-    const moonX = this.scale.width - 70;
-    const moonY = 50;
-    this.backgroundGraphics.fillStyle(0x3a3a50);
-    this.backgroundGraphics.fillCircle(moonX, moonY, 45);
-    this.backgroundGraphics.fillStyle(0x4a4a60);
-    this.backgroundGraphics.fillCircle(moonX, moonY, 38);
-    this.backgroundGraphics.fillStyle(0xe8e8d0);
-    this.backgroundGraphics.fillCircle(moonX, moonY, 28);
-    this.backgroundGraphics.fillStyle(0xf5f5e8);
-    this.backgroundGraphics.fillCircle(moonX - 5, moonY - 5, 20);
-    // Subtle Stellar logo on the moon
-    this.drawStellarLogoOnMoon(moonX, moonY);
-    this.backgroundGraphics.fillStyle(0xc8c8b0);
-    this.backgroundGraphics.fillRect(moonX + 5, moonY + 8, 6, 6);
-    this.backgroundGraphics.fillRect(moonX - 12, moonY + 3, 4, 4);
-    this.backgroundGraphics.fillRect(moonX + 10, moonY - 8, 3, 3);
-
-    // FAR background layer - very dark silhouettes (parallax 0.05)
-    const farParallaxX = scrollX * 0.05;
-    const farSpacing = 400;
-    const farNumBuildings = Math.ceil(this.scale.width / farSpacing) + 3;
-    this.backgroundGraphics.fillStyle(0x15151f);
-    for (let i = 0; i < farNumBuildings; i++) {
-      const baseX = i * farSpacing;
-      const offsetX = farParallaxX % farSpacing;
-      const buildingX = baseX - offsetX;
-      const buildingIndex = Math.floor((farParallaxX + baseX) / farSpacing);
-      const buildingHeight = 150 + ((buildingIndex * 47) % 200);
-      const buildingWidth = 180 + ((buildingIndex * 29) % 120);
-      const baseY = this.scale.height * 0.45 + cameraOffsetY * 0.05;
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 800);
-    }
-
-    // MID background layer - darker silhouettes with slight detail (parallax 0.1)
-    const midParallaxX = scrollX * 0.1;
-    const midSpacing = 300;
-    const midNumBuildings = Math.ceil(this.scale.width / midSpacing) + 3;
-    for (let i = 0; i < midNumBuildings; i++) {
-      const baseX = i * midSpacing;
-      const offsetX = midParallaxX % midSpacing;
-      const buildingX = baseX - offsetX;
-      const buildingIndex = Math.floor((midParallaxX + baseX) / midSpacing);
-      const buildingHeight = 180 + ((buildingIndex * 41) % 250);
-      const buildingWidth = 140 + ((buildingIndex * 31) % 100);
-      const baseY = this.scale.height * 0.5 + cameraOffsetY * 0.1;
-
-      this.backgroundGraphics.fillStyle(0x1f1f2a);
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 800);
-
-      this.backgroundGraphics.fillStyle(0x4a3520);
-      const midMaxRows = Math.ceil((this.scale.height - (baseY - buildingHeight)) / 40);
-      for (let wy = 0; wy < midMaxRows; wy++) {
-        for (let wx = 0; wx < buildingWidth / 35; wx++) {
-          const windowX = buildingX + 15 + wx * 35;
-          // Skip windows that extend past building edge
-          if (windowX + 12 > buildingX + buildingWidth - 10) continue;
-          if ((buildingIndex + wx + wy) % 3 !== 0) {
-            this.backgroundGraphics.fillRect(
-              windowX,
-              baseY - buildingHeight + 20 + wy * 40,
-              12, 16
-            );
-          }
-        }
-      }
-    }
-
-    // NEAR background layer - more detailed silhouettes (parallax 0.15)
-    const nearParallaxX = scrollX * 0.15;
-    const nearSpacing = 250;
-    const nearNumBuildings = Math.ceil(this.scale.width / nearSpacing) + 3;
-    for (let i = 0; i < nearNumBuildings; i++) {
-      const baseX = i * nearSpacing;
-      const offsetX = nearParallaxX % nearSpacing;
-      const buildingX = baseX - offsetX;
-      const buildingIndex = Math.floor((nearParallaxX + baseX) / nearSpacing);
-      const buildingHeight = 200 + ((buildingIndex * 37) % 280);
-      const buildingWidth = 120 + ((buildingIndex * 23) % 80);
-      const baseY = this.scale.height * 0.55 + cameraOffsetY * 0.15;
-
-      this.backgroundGraphics.fillStyle(0x1a1a25);
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, 15, buildingHeight + 800);
-
-      this.backgroundGraphics.fillStyle(0x252530);
-      this.backgroundGraphics.fillRect(buildingX + 15, baseY - buildingHeight, buildingWidth - 15, buildingHeight + 800);
-
-      const nearMaxRows = Math.ceil((this.scale.height - (baseY - buildingHeight)) / 35);
-      for (let wy = 0; wy < nearMaxRows; wy++) {
-        for (let wx = 0; wx < (buildingWidth - 30) / 30; wx++) {
-          const windowX = buildingX + 25 + wx * 30;
-          // Skip windows that extend past building edge
-          if (windowX + 14 > buildingX + buildingWidth - 10) continue;
-          const lit = (buildingIndex + wx + wy * 2) % 4 !== 0;
-          this.backgroundGraphics.fillStyle(lit ? 0x6b4420 : 0x1a1a25);
-          this.backgroundGraphics.fillRect(
-            windowX,
-            baseY - buildingHeight + 15 + wy * 35,
-            14, 20
-          );
-        }
-      }
-    }
-
-    // Update and draw snowflakes (pixel-style squares)
-    // Use stored death velocity for snow drift during death animation
-    const snowHorizontalSpeed = this.deathVelocityX * 0.60;
-
-    for (const flake of this.snowflakes) {
-      flake.y += flake.speed;
-      // Move snow left based on momentum at death, plus gentle drift
-      flake.x -= snowHorizontalSpeed + Math.sin(flake.y * 0.01) * 0.3;
-      if (flake.y > this.scale.height) {
-        flake.y = -5;
-        flake.x = Math.random() * this.scale.width;
-      }
-      if (flake.x < 0) flake.x = this.scale.width;
-      if (flake.x > this.scale.width) flake.x = 0;
-      // Use same parallax as near background layer (0.15) so snow sits in that depth layer
-      const size = Math.ceil(flake.size);
-      this.backgroundGraphics.fillStyle(0xffffff);
-      this.backgroundGraphics.fillRect(Math.floor(flake.x), Math.floor(flake.y + cameraOffsetY * 0.15), size, size);
-    }
-
-    // Player falling (using death X and Y position)
-    const playerHeight = fromFixed(Constants.PLAYER_HEIGHT);
-    const playerWidth = fromFixed(Constants.PLAYER_WIDTH);
-    const playerDeathScreenX = this.deathX - this.frozenScrollX + playerScreenX - fromFixed(Constants.PLAYER_START_X);
-    // Sprite center should be at left edge + half width
-    const playerSpriteX = playerDeathScreenX + playerWidth / 2;
-    const playerSpriteY = this.deathY + cameraOffsetY + playerHeight / 2;
-    this.playerSprite.setPosition(playerSpriteX, playerSpriteY);
-
-    // Draw warm glow effect around Santa (follows during death)
-    this.glowGraphics.clear();
-    this.drawSantaGlow(playerSpriteX, playerSpriteY);
-
-    // Draw buildings (frozen) - reuse the same rendering logic
-    this.platformGraphics.clear();
-    const bldgHeight = 3000;
-
-    // Hide all hotel sign texts first, then show ones we need
-    for (const text of this.hotelSignTexts) {
-      text.setVisible(false);
-    }
-    let hotelTextIndex = 0;
-
-    // Hide all train sign texts first
-    for (const text of this.trainSignTexts) {
-      text.setVisible(false);
-    }
-    let trainTextIndex = 0;
-
-    // Hide all billboard sprites first
-    for (const sprite of this.billboardSprites) {
-      sprite.setVisible(false);
-    }
-    let billboardSpriteIndex = 0;
-
-    // Retro pixel art color palettes (same as render())
-    const colorPalettes = [
-      { roof: 0x6b3a3a, body: 0x8b4545, shadow: 0x4a2525, highlight: 0xa55555, brick: 0x732d2d, mortar: 0x3d1c1c },
-      { roof: 0x3a4a6b, body: 0x455580, shadow: 0x252d4a, highlight: 0x5565a0, brick: 0x2d3d73, mortar: 0x1c2540 },
-      { roof: 0x4a3a6b, body: 0x554580, shadow: 0x2d254a, highlight: 0x6555a0, brick: 0x3d2d73, mortar: 0x251c40 },
-      { roof: 0x3a5a4a, body: 0x456050, shadow: 0x253a2d, highlight: 0x558065, brick: 0x2d4a3d, mortar: 0x1c3025 },
-    ];
-
-    for (const platform of state.platforms) {
-      const px = fromFixed(platform.x) - scrollX + playerScreenX - fromFixed(Constants.PLAYER_START_X);
-      const py = fromFixed(platform.y) + cameraOffsetY;
-      const pw = fromFixed(platform.width);
-
-      // Skip platforms that are completely off screen
-      const margin = 500;
-      if (px + pw < -margin || px > this.scale.width + margin) {
-        continue;
-      }
-
-      const worldX = fromFixed(platform.x);
-      const buildingType = platform.buildingType || 'standard';
-      const colorIndex = platform.colorIndex || 0;
-      const colors = colorPalettes[colorIndex % colorPalettes.length];
-
-      if (buildingType === 'train') {
-        this.drawTrain(px, py, pw, bldgHeight, trainTextIndex++, worldX);
-      } else if (buildingType === 'billboard') {
-        const bannerIndex = this.bannerAssignments.get(worldX) ?? 0;
-        this.drawBillboard(px, py, pw, bldgHeight, colors, bannerIndex, billboardSpriteIndex++, worldX);
-      } else if (buildingType === 'billboard-top') {
-        // Billboard top walkway - visual is already drawn by the billboard below
-      } else if (buildingType === 'clocktower') {
-        this.drawClockTower(px, py, pw, bldgHeight, colors, worldX);
-      } else if (buildingType === 'townhouse') {
-        this.drawTownhouse(px, py, pw, bldgHeight, colors, worldX);
-      } else if (buildingType === 'hotel') {
-        const hotelIndex = this.hotelAssignments.get(worldX) ?? 0;
-        this.drawHotel(px, py, pw, bldgHeight, colors, hotelIndex, hotelTextIndex++, worldX);
-      } else {
-        this.drawStandardBuilding(px, py, pw, bldgHeight, colors, worldX);
-      }
-    }
-  }
 
   private async endGame(): Promise<void> {
     this.isRunning = false;
     this.isSubmitting = true;
+
+    // Play death sound and fade out music
+    this.playSound('death');
+    this.fadeOutMusic(1500);
 
     const finalScore = this.simulation.getScore();
     console.log(`Game over! Score: ${finalScore}, Ticks: ${this.inputs.length}`);
@@ -2039,20 +3178,194 @@ export class GameScene extends Phaser.Scene {
     });
   }
 
-  // Draw warm glow effect around Santa
+  // Draw warm glow effect around Santa - prominent spotlight effect
   private drawSantaGlow(x: number, y: number): void {
-    // Subtle layered circular glow with low opacity
-    // Using additive blend mode for a warm light effect
+    // Large atmospheric spotlight around Santa with layered radial glow
+    // Using additive blend mode for a warm, vibrant light effect
     const glowLayers = [
-      { radius: 80, color: 0x331a00, alpha: 0.06 }, // Outer warm glow
-      { radius: 55, color: 0x4d2600, alpha: 0.08 },
-      { radius: 35, color: 0x663300, alpha: 0.1 },
-      { radius: 20, color: 0x804000, alpha: 0.12 },
+      { radius: 200, color: 0x1a0800, alpha: 0.15 }, // Very outer ambient
+      { radius: 160, color: 0x2a1000, alpha: 0.18 }, // Outer warm glow
+      { radius: 120, color: 0x3d1800, alpha: 0.22 },
+      { radius: 90, color: 0x552200, alpha: 0.25 },
+      { radius: 65, color: 0x663300, alpha: 0.28 },
+      { radius: 45, color: 0x884400, alpha: 0.30 },
+      { radius: 30, color: 0xaa5500, alpha: 0.32 }, // Bright inner core
+      { radius: 18, color: 0xcc6600, alpha: 0.35 }, // Hot center
     ];
 
     for (const layer of glowLayers) {
       this.glowGraphics.fillStyle(layer.color, layer.alpha);
       this.glowGraphics.fillCircle(x, y, layer.radius);
+    }
+
+    // Add a subtle white/yellow core highlight right on Santa
+    this.glowGraphics.fillStyle(0xffaa44, 0.08);
+    this.glowGraphics.fillCircle(x, y, 50);
+    this.glowGraphics.fillStyle(0xffcc66, 0.05);
+    this.glowGraphics.fillCircle(x, y, 35);
+  }
+
+  // Linear interpolation between two colors
+  private lerpColor(color1: number, color2: number, t: number): number {
+    const r1 = (color1 >> 16) & 0xff;
+    const g1 = (color1 >> 8) & 0xff;
+    const b1 = color1 & 0xff;
+    const r2 = (color2 >> 16) & 0xff;
+    const g2 = (color2 >> 8) & 0xff;
+    const b2 = color2 & 0xff;
+
+    const r = Math.round(r1 + (r2 - r1) * t);
+    const g = Math.round(g1 + (g2 - g1) * t);
+    const b = Math.round(b1 + (b2 - b1) * t);
+
+    return (r << 16) | (g << 8) | b;
+  }
+
+  // Draw shadow under Santa (drawn on platformGraphics, not glow)
+  private drawSantaShadow(x: number, y: number, groundY: number): void {
+    // Calculate shadow position - below Santa's feet
+    const shadowY = groundY + 5; // Slightly below ground level
+    const shadowWidth = 70;
+    const shadowHeight = 18;
+
+    // Distance from ground affects shadow size and opacity
+    const distanceFromGround = Math.max(0, groundY - y);
+    const shadowScale = Math.max(0.5, 1 - distanceFromGround / 200);
+    const shadowAlpha = Math.max(0.1, 0.5 - distanceFromGround / 300);
+
+    // Draw layered ellipse shadow for smooth gradient effect
+    const layers = 5;
+    for (let i = layers; i >= 1; i--) {
+      const layerScale = shadowScale * (i / layers);
+      const layerAlpha = shadowAlpha * (1 - (i - 1) / layers) * 0.6;
+      const w = shadowWidth * layerScale;
+      const h = shadowHeight * layerScale;
+
+      this.platformGraphics.fillStyle(0x000000, layerAlpha);
+      this.platformGraphics.fillEllipse(x, shadowY, w, h);
+    }
+  }
+
+  // Create the radial gradient vignette texture
+  private createVignetteTexture(): void {
+    const ctx = this.vignetteCanvas.getContext('2d')!;
+    const size = this.vignetteCanvas.width;
+    const centerX = size / 2;
+    const centerY = size / 2;
+
+    // Create radial gradient from center (transparent) to edge (dark)
+    const gradient = ctx.createRadialGradient(
+      centerX, centerY, 50,   // Smaller inner circle for harsher effect
+      centerX, centerY, size / 2  // Outer circle (edge of canvas)
+    );
+
+    // Harsher gradient - darkness starts earlier and gets darker
+    gradient.addColorStop(0, 'rgba(255, 255, 255, 1)');     // Center: full white
+    gradient.addColorStop(0.15, 'rgba(220, 215, 225, 1)');  // Darkening starts earlier
+    gradient.addColorStop(0.3, 'rgba(140, 130, 150, 1)');   // Medium-dark
+    gradient.addColorStop(0.5, 'rgba(70, 60, 80, 1)');      // Dark
+    gradient.addColorStop(0.7, 'rgba(30, 25, 40, 1)');      // Very dark
+    gradient.addColorStop(1, 'rgba(10, 8, 15, 1)');         // Nearly black at edges
+
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, size, size);
+
+    // Add texture to Phaser
+    if (this.textures.exists('vignette')) {
+      this.textures.remove('vignette');
+    }
+    this.textures.addCanvas('vignette', this.vignetteCanvas);
+  }
+
+  // Position the vignette overlay centered on Santa
+  private updateVignettePosition(santaX: number, santaY: number): void {
+    this.vignetteSprite.setPosition(santaX, santaY);
+  }
+
+  // Seeded random for deterministic pseudo-random values
+  private seededRandom(seed: number, i: number, multiplier: number = 127.1): number {
+    const x = Math.sin(seed + i * multiplier) * 43758.5453;
+    return x - Math.floor(x);
+  }
+
+  // Draw a jagged mountain range with tree-like silhouette
+  private drawJaggedMountain(
+    originX: number,
+    baseY: number,
+    peaks: { x: number; h: number }[],
+    color: number,
+    width: number,
+    jaggedSize: number,
+    seed: number
+  ): void {
+    this.backgroundGraphics.fillStyle(color);
+    this.backgroundGraphics.beginPath();
+    this.backgroundGraphics.moveTo(originX - 50, baseY);
+
+    let pointIndex = 0;
+    for (let x = 0; x <= width; x += jaggedSize * 0.6) {
+      let h = 0;
+      for (let p = 0; p < peaks.length; p++) {
+        const peakX = peaks[p].x * width;
+        const peakH = peaks[p].h;
+        const dist = Math.abs(x - peakX);
+        const influence = Math.max(0, 1 - dist / (width * 0.35));
+        h = Math.max(h, peakH * influence * influence);
+      }
+
+      const jag = this.seededRandom(seed, pointIndex) * jaggedSize;
+      const jagDir = this.seededRandom(seed, pointIndex + 1000) > 0.5 ? 1 : -1;
+      const finalY = baseY - h * baseY * 0.5 - jag * jagDir * 0.5;
+
+      this.backgroundGraphics.lineTo(originX + x, finalY);
+
+      if (this.seededRandom(seed, pointIndex + 500) > 0.3) {
+        const spikeH = jaggedSize * (0.5 + this.seededRandom(seed, pointIndex + 2000) * 0.8);
+        this.backgroundGraphics.lineTo(originX + x + jaggedSize * 0.3, finalY - spikeH);
+        this.backgroundGraphics.lineTo(originX + x + jaggedSize * 0.6, finalY + jaggedSize * 0.2);
+      }
+
+      pointIndex++;
+    }
+
+    this.backgroundGraphics.lineTo(originX + width + 50, baseY);
+    this.backgroundGraphics.closePath();
+    this.backgroundGraphics.fillPath();
+  }
+
+  // Draw lights scattered on a mountain
+  private drawMountainLights(
+    originX: number,
+    baseY: number,
+    peaks: { x: number; h: number }[],
+    width: number,
+    lightCount: number,
+    seed: number,
+    alpha: number
+  ): void {
+    for (let i = 0; i < lightCount; i++) {
+      const lx = originX + this.seededRandom(seed, i, 73.7) * width;
+      const relX = (lx - originX) / width;
+
+      let h = 0;
+      for (let p = 0; p < peaks.length; p++) {
+        const peakX = peaks[p].x;
+        const peakH = peaks[p].h;
+        const dist = Math.abs(relX - peakX);
+        const influence = Math.max(0, 1 - dist / 0.35);
+        h = Math.max(h, peakH * influence * influence);
+      }
+
+      const lightH = this.seededRandom(seed, i + 100, 73.7) * h * 0.85;
+      const ly = baseY - lightH * baseY * 0.5;
+
+      if (ly < baseY - 10) {
+        const lightColor = this.seededRandom(seed, i + 200, 73.7) > 0.6 ? 0xffaa44 : 0xffdd88;
+        this.backgroundGraphics.fillStyle(lightColor, alpha * 0.3);
+        this.backgroundGraphics.fillRect(lx - 2, ly - 2, 5, 5);
+        this.backgroundGraphics.fillStyle(lightColor, alpha);
+        this.backgroundGraphics.fillRect(lx, ly, 2, 2);
+      }
     }
   }
 
@@ -2117,26 +3430,345 @@ export class GameScene extends Phaser.Scene {
   }
 
   // Building drawing methods
-  private drawStandardBuilding(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, worldX: number = 0): void {
-    // Draw brick pattern building body first
-    this.drawBrickWall(px, py + 25, pw, Math.min(height, 2000), colors, worldX);
+  private drawStandardBuilding(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number; edge?: number }, worldX: number = 0): void {
+    const snowDepth = 20;       // Snow layer Santa runs on (visible from front)
+    const ledgeHeight = 4;      // Concrete ledge visible below snow
+    const frontFaceHeight = 20; // Front face with panels
+    const totalRoofHeight = snowDepth + ledgeHeight + frontFaceHeight;
+    const sideWidth = 45;       // Width of 3D side panel
 
-    // Rooftop with pixel art shading
-    // Dark edge (top)
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillRect(px, py, pw, 4);
-    // Main roof
-    this.platformGraphics.fillStyle(colors.roof);
-    this.platformGraphics.fillRect(px, py + 4, pw, 18);
-    // Highlight edge (bottom of roof)
-    this.platformGraphics.fillStyle(colors.highlight);
-    this.platformGraphics.fillRect(px, py + 22, pw, 3);
+    // Draw brick pattern building body first (starts below the rooftop structure)
+    this.drawBrickWall(px + sideWidth, py + totalRoofHeight, pw - sideWidth, Math.min(height, 2000), colors, worldX);
 
-    // Organic snow on rooftop with hills, drips, and icicles
-    this.drawOrganicSnow(px, py, pw, worldX);
+    // === 3D SIDE PANEL (left side of building for depth) ===
+    this.draw3DSidePanel(px, py + totalRoofHeight, sideWidth, Math.min(height, 2000), colors, worldX);
 
-    // Windows - start below the roof (py + 25 is where body starts)
-    this.drawPixelWindows(px, py + 25, pw, height, colors, worldX);
+    // Offset to not cover side panel
+    const frontStartX = px + sideWidth;
+    const frontWidth = pw - sideWidth;
+
+    // === SNOW LAYER (snow covering the entire front roof) ===
+    // Snow covers from py down to py + totalRoofHeight (over ledge and front face)
+    const snowTotalHeight = totalRoofHeight;
+
+    // Fill the gap above the side wall's diagonal top edge with snow (with gradient)
+    // The side wall top goes from (px, py + totalRoofHeight - topDepth) to (frontStartX, py + totalRoofHeight)
+    const topDepth = 42; // Must match draw3DSidePanel
+    const sideWallTopY = py + totalRoofHeight - topDepth; // Where side wall top-left is (py + 2)
+
+    // Helper to get left edge x at a given y (follows the diagonal bottom edge)
+    const getLeadingLeftX = (atY: number) => {
+      if (atY <= sideWallTopY) return px; // Above diagonal start, full width
+      // Diagonal from (px, sideWallTopY) to (frontStartX, py + totalRoofHeight)
+      const t = (atY - sideWallTopY) / (py + totalRoofHeight - sideWallTopY);
+      return px + t * sideWidth;
+    };
+
+    // Draw gradient bands for the leading edge snow
+    const leadingBands = 10;
+    const leadingBandHeight = totalRoofHeight / leadingBands;
+    for (let i = 0; i < leadingBands; i++) {
+      const t = i / (leadingBands - 1);
+      // Same gradient as front snow: white to slightly blue-grey
+      const r = Math.floor(255 - t * 40);
+      const g = Math.floor(255 - t * 30);
+      const b = Math.floor(255 - t * 15);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
+
+      const bandY = py + i * leadingBandHeight;
+      const bandYBottom = bandY + leadingBandHeight + 1;
+
+      // Get left edge positions (follow diagonal where needed)
+      const leftXTop = getLeadingLeftX(bandY);
+      const leftXBottom = getLeadingLeftX(bandYBottom);
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(leftXTop, bandY);
+      this.platformGraphics.lineTo(frontStartX, bandY);
+      this.platformGraphics.lineTo(frontStartX, bandYBottom);
+      this.platformGraphics.lineTo(leftXBottom, bandYBottom);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Trailing edge parameters
+    const trailingEdgeInset = 60;
+
+    // Helper to get right edge x at a given y position (interpolates from inset at top to full width at bottom)
+    const getRightEdgeX = (atY: number) => {
+      const t = (atY - py) / totalRoofHeight; // 0 at top, 1 at bottom
+      return px + pw - trailingEdgeInset * (1 - t);
+    };
+
+    // Main snow surface (top) - bright white trapezoid
+    this.platformGraphics.fillStyle(0xffffff);
+    this.platformGraphics.beginPath();
+    this.platformGraphics.moveTo(frontStartX, py);
+    this.platformGraphics.lineTo(getRightEdgeX(py), py);
+    this.platformGraphics.lineTo(getRightEdgeX(py + 6), py + 6);
+    this.platformGraphics.lineTo(frontStartX, py + 6);
+    this.platformGraphics.closePath();
+    this.platformGraphics.fillPath();
+
+    // Snow front face with gradient - trapezoid bands
+    const snowBands = 10;
+    const bandHeight = (snowTotalHeight - 6) / snowBands;
+    for (let i = 0; i < snowBands; i++) {
+      const t = i / (snowBands - 1);
+      // Gradient from bright white to slightly blue-grey
+      const r = Math.floor(255 - t * 40);
+      const g = Math.floor(255 - t * 30);
+      const b = Math.floor(255 - t * 15);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
+
+      const bandY = py + 6 + i * bandHeight;
+      const bandYBottom = bandY + bandHeight + 1;
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(frontStartX, bandY);
+      this.platformGraphics.lineTo(getRightEdgeX(bandY), bandY);
+      this.platformGraphics.lineTo(getRightEdgeX(bandYBottom), bandYBottom);
+      this.platformGraphics.lineTo(frontStartX, bandYBottom);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Windows - start below the rooftop structure (centered in front face, not full building width)
+    this.drawPixelWindows(frontStartX, py + totalRoofHeight, frontWidth, height, colors, worldX);
+
+    // Draw icicles hanging from the bottom of the snow (in front of windows)
+    this.drawIcicles(frontStartX, py + totalRoofHeight, frontWidth, worldX);
+  }
+
+  // Draw icicles hanging from a ledge
+  private drawIcicles(px: number, py: number, pw: number, worldX: number = 0): void {
+    const seed = Math.abs(Math.floor(worldX * 0.1)) % 1000;
+    const icicleSpacing = 18;
+    const numIcicles = Math.floor(pw / icicleSpacing);
+
+    for (let i = 0; i < numIcicles; i++) {
+      const icicleSeed = (seed + i * 37) % 100;
+      const icicleX = px + 8 + i * icicleSpacing + (icicleSeed % 8) - 4;
+
+      if (icicleX < px || icicleX > px + pw - 4) continue;
+
+      // Vary icicle length
+      let icicleLength: number;
+      if (icicleSeed < 20) {
+        icicleLength = 8 + (icicleSeed % 6); // Short
+      } else if (icicleSeed < 60) {
+        icicleLength = 14 + (icicleSeed % 10); // Medium
+      } else if (icicleSeed < 85) {
+        icicleLength = 24 + (icicleSeed % 12); // Long
+      } else {
+        continue; // Gap (no icicle)
+      }
+
+      // Draw tapered icicle
+      const icicleWidth = 4;
+      // Main body (white/light blue)
+      this.platformGraphics.fillStyle(0xe8f4ff);
+      this.platformGraphics.fillRect(icicleX, py, icicleWidth, icicleLength - 4);
+      // Tapered tip
+      this.platformGraphics.fillRect(icicleX + 1, py + icicleLength - 4, icicleWidth - 2, 3);
+      this.platformGraphics.fillRect(icicleX + 1, py + icicleLength - 1, 1, 2);
+      // Highlight on left
+      this.platformGraphics.fillStyle(0xffffff);
+      this.platformGraphics.fillRect(icicleX, py, 1, icicleLength - 2);
+      // Shadow on right
+      this.platformGraphics.fillStyle(0xc0d8e8);
+      this.platformGraphics.fillRect(icicleX + icicleWidth - 1, py + 2, 1, icicleLength - 6);
+    }
+  }
+
+  // Draw a single icicle at a specific position
+  private drawSingleIcicle(x: number, y: number, length: number): void {
+    const icicleWidth = 4;
+    // Main body
+    this.platformGraphics.fillStyle(0xe8f4ff);
+    this.platformGraphics.fillRect(x, y, icicleWidth, length - 4);
+    // Tapered tip
+    this.platformGraphics.fillRect(x + 1, y + length - 4, icicleWidth - 2, 3);
+    this.platformGraphics.fillRect(x + 1, y + length - 1, 1, 2);
+    // Highlight
+    this.platformGraphics.fillStyle(0xffffff);
+    this.platformGraphics.fillRect(x, y, 1, length - 2);
+    // Shadow
+    this.platformGraphics.fillStyle(0xc0d8e8);
+    this.platformGraphics.fillRect(x + icicleWidth - 1, y + 2, 1, length - 6);
+  }
+
+  // Draw 3D side panel on left side of building for depth illusion
+  private draw3DSidePanel(px: number, py: number, sideWidth: number, height: number, colors: { body: number; shadow: number; highlight: number; brick: number; mortar: number; edge?: number }, worldX: number = 0): void {
+    // Roof structure dimensions (must match drawStandardBuilding)
+    const snowDepth = 20;
+    const ledgeHeight = 4;
+    const frontFaceHeight = 20;
+    const totalRoofHeight = snowDepth + ledgeHeight + frontFaceHeight;
+
+    const topDepth = 42;
+
+    // === MAIN SIDE WALL (below snow, with vertical left edge) ===
+    // Draw base wall first so the snow cap can sit cleanly on top.
+    this.platformGraphics.fillStyle(0x0c1420);
+    this.platformGraphics.beginPath();
+    this.platformGraphics.moveTo(px, py - topDepth); // top-left (snow point)
+    this.platformGraphics.lineTo(px, py + height); // straight DOWN (vertical left edge)
+    this.platformGraphics.lineTo(px + sideWidth, py + height); // across bottom
+    this.platformGraphics.lineTo(px + sideWidth, py); // up right side to meet roof top
+    this.platformGraphics.closePath();
+    this.platformGraphics.fillPath();
+
+    // Add gradient bands for depth (left to right)
+    const gradientSteps = 8;
+    for (let i = 0; i < gradientSteps; i++) {
+      const t = i / gradientSteps;
+      const tNext = (i + 1) / gradientSteps;
+
+      const brightness = 0.2 + t * 0.6;
+      const r = Math.floor(0x10 * brightness);
+      const g = Math.floor(0x1a * brightness);
+      const b = Math.floor(0x28 * brightness);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
+
+      const x1 = px + sideWidth * t;
+      const x2 = px + sideWidth * tNext;
+
+      // Top edge: diagonal from (px, py - topDepth) to (px + sideWidth, py)
+      const topY1 = py - topDepth + topDepth * t;
+      const topY2 = py - topDepth + topDepth * tNext;
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(x1, topY1);
+      this.platformGraphics.lineTo(x2, topY2);
+      this.platformGraphics.lineTo(x2, py + height);
+      this.platformGraphics.lineTo(x1, py + height);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Dark left edge (vertical)
+    this.platformGraphics.fillStyle(0x040810);
+    this.platformGraphics.fillRect(px, py - topDepth, 3, height + topDepth);
+
+    // Vertical edge highlight where side meets front (run full height for a clean leading edge)
+    this.platformGraphics.fillStyle(0x2a3848);
+    this.platformGraphics.fillRect(px + sideWidth - 2, py, 2, height);
+
+    // Draw side windows (2 columns, thin for perspective)
+    const windowWidth = 7;
+    const windowHeight = 90;
+    const windowSpacingY = 110; // Match front windows
+    const windowSpacingX = 14; // Gap between the 2 windows
+    const windowMarginX = 12; // Push windows right (closer to camera)
+    const windowMarginY = -40; // Move windows up closer to roof
+    const perspectiveSkew = 8; // How much the left edge shifts up
+    const perspectiveYOffset = 12; // Far window is higher up the wall (perspective)
+    const dimFactor = 0.7; // Slightly dimmer than front (perspective)
+
+    let windowY = py + totalRoofHeight + windowMarginY;
+    let row = 0;
+
+    while (windowY + windowHeight < py + height - 20) {
+      // Draw 2 windows per row
+      for (let col = 0; col < 2; col++) {
+        const windowX = px + windowMarginX + col * windowSpacingX;
+        // Far window (col 0) is higher up the wall for perspective
+        const windowYOffset = col === 0 ? -perspectiveYOffset : 0;
+        const adjustedWindowY = windowY + windowYOffset;
+
+        // Pick a neon color based on position (match front window color selection)
+        const colorIndex = Math.abs(Math.floor(worldX * 0.3 + col * 13 + row * 7)) % this.neonWindowColors.length;
+        const neonColor = this.neonWindowColors[colorIndex];
+
+        // Trapezoid window for perspective effect
+        // Left edge shifts up (receding into background)
+        const leftTop = adjustedWindowY - perspectiveSkew;
+        const leftBottom = adjustedWindowY + windowHeight - perspectiveSkew;
+        const rightTop = adjustedWindowY;
+        const rightBottom = adjustedWindowY + windowHeight;
+
+        // Outer glow (bleeding light effect) - trapezoid
+        this.platformGraphics.fillStyle(this.darkenColor(neonColor.outer, dimFactor));
+        this.platformGraphics.beginPath();
+        this.platformGraphics.moveTo(windowX - 2, leftTop - 2);
+        this.platformGraphics.lineTo(windowX + windowWidth + 2, rightTop - 2);
+        this.platformGraphics.lineTo(windowX + windowWidth + 2, rightBottom + 2);
+        this.platformGraphics.lineTo(windowX - 2, leftBottom + 2);
+        this.platformGraphics.closePath();
+        this.platformGraphics.fillPath();
+
+        // Window frame (dark) - trapezoid
+        this.platformGraphics.fillStyle(0x0a0a12);
+        this.platformGraphics.beginPath();
+        this.platformGraphics.moveTo(windowX - 1, leftTop - 1);
+        this.platformGraphics.lineTo(windowX + windowWidth + 1, rightTop - 1);
+        this.platformGraphics.lineTo(windowX + windowWidth + 1, rightBottom + 1);
+        this.platformGraphics.lineTo(windowX - 1, leftBottom + 1);
+        this.platformGraphics.closePath();
+        this.platformGraphics.fillPath();
+
+        // Window interior with gradient bands (trapezoid shaped)
+        // Gradient from highlight (top) to inner (bottom) - match front windows
+        const bands = 8;
+        for (let b = 0; b < bands; b++) {
+          const t = b / (bands - 1);
+          const bandColor = this.lerpColor(
+            this.darkenColor(neonColor.highlight, dimFactor),
+            this.darkenColor(neonColor.inner, dimFactor),
+            t
+          );
+          this.platformGraphics.fillStyle(bandColor);
+
+          // Calculate trapezoid band positions
+          const bandTopLeft = leftTop + (leftBottom - leftTop) * (b / bands);
+          const bandBottomLeft = leftTop + (leftBottom - leftTop) * ((b + 1) / bands);
+          const bandTopRight = rightTop + (rightBottom - rightTop) * (b / bands);
+          const bandBottomRight = rightTop + (rightBottom - rightTop) * ((b + 1) / bands);
+
+          this.platformGraphics.beginPath();
+          this.platformGraphics.moveTo(windowX, bandTopLeft);
+          this.platformGraphics.lineTo(windowX + windowWidth, bandTopRight);
+          this.platformGraphics.lineTo(windowX + windowWidth, bandBottomRight + 1);
+          this.platformGraphics.lineTo(windowX, bandBottomLeft + 1);
+          this.platformGraphics.closePath();
+          this.platformGraphics.fillPath();
+        }
+
+        // Bright hot spot in upper portion (trapezoid)
+        const hotspotHeight = windowHeight / 4;
+        const hotspotLeftTop = leftTop + 2;
+        const hotspotLeftBottom = leftTop + hotspotHeight * (1 - perspectiveSkew / windowHeight);
+        const hotspotRightTop = rightTop + 2;
+        const hotspotRightBottom = rightTop + hotspotHeight;
+        this.platformGraphics.fillStyle(this.darkenColor(neonColor.highlight, dimFactor));
+        this.platformGraphics.beginPath();
+        this.platformGraphics.moveTo(windowX + 1, hotspotLeftTop);
+        this.platformGraphics.lineTo(windowX + windowWidth - 1, hotspotRightTop);
+        this.platformGraphics.lineTo(windowX + windowWidth - 1, hotspotRightBottom);
+        this.platformGraphics.lineTo(windowX + 1, hotspotLeftBottom);
+        this.platformGraphics.closePath();
+        this.platformGraphics.fillPath();
+      }
+
+      windowY += windowSpacingY;
+      row++;
+    }
+
+    // Left edge darkest shadow
+    this.platformGraphics.fillStyle(0x040810);
+    const shadowStartY = py + totalRoofHeight;
+    if (shadowStartY < py + height) {
+      this.platformGraphics.fillRect(px, shadowStartY, 3, py + height - shadowStartY);
+    }
+  }
+
+  // Helper to darken a color by a factor (0-1)
+  private darkenColor(color: number, factor: number): number {
+    const r = Math.floor(((color >> 16) & 0xff) * factor);
+    const g = Math.floor(((color >> 8) & 0xff) * factor);
+    const b = Math.floor((color & 0xff) * factor);
+    return (r << 16) | (g << 8) | b;
   }
 
   // Draw pixel art brick wall pattern
@@ -2433,25 +4065,51 @@ export class GameScene extends Phaser.Scene {
           this.platformGraphics.fillRect(wx + windowWidth / 2 - 2, wy, 4, windowHeight);
           this.platformGraphics.fillRect(wx, wy + windowHeight / 2 - 2, windowWidth, 4);
         } else {
-          // Lit window with warm glow (~83%)
-          // Outer glow
-          this.platformGraphics.fillStyle(0x4a3520);
+          // Lit window with neon gradient (~83%) - pick color based on position
+          const colorIndex = Math.abs(Math.floor(worldX * 0.3 + col * 13 + row * 7)) % this.neonWindowColors.length;
+          const neonColor = this.neonWindowColors[colorIndex];
+
+          // Gentle smooth flicker on 1 in 4 windows
+          const flickerSeed = Math.abs(Math.floor(worldX * 0.5 + col * 29 + row * 53)) % 100;
+          const shouldFlicker = flickerSeed % 4 === 0;
+          const flicker = shouldFlicker ? 0.65 + 0.35 * Math.sin(this.flickerTime * 0.3 + flickerSeed * 0.5) : 1.0;
+          const applyFlicker = (color: number) => {
+            if (!shouldFlicker) return color;
+            const r = Math.floor(((color >> 16) & 0xff) * flicker);
+            const g = Math.floor(((color >> 8) & 0xff) * flicker);
+            const b = Math.floor((color & 0xff) * flicker);
+            return (r << 16) | (g << 8) | b;
+          };
+
+          // Outer glow (bleeding light effect)
+          this.platformGraphics.fillStyle(applyFlicker(neonColor.outer));
+          this.platformGraphics.fillRect(wx - 5, wy - 5, windowWidth + 10, windowHeight + 10);
+
+          // Window frame
+          this.platformGraphics.fillStyle(0x0a0a12);
           this.platformGraphics.fillRect(wx - 2, wy - 2, windowWidth + 4, windowHeight + 4);
 
-          // Window interior (warm orange)
-          this.platformGraphics.fillStyle(0x8b5a30);
-          this.platformGraphics.fillRect(wx, wy, windowWidth, windowHeight);
+          // Draw vertical gradient bands for smooth color transition
+          const gradientBands = 8;
+          const bandHeight = windowHeight / gradientBands;
+          for (let band = 0; band < gradientBands; band++) {
+            const progress = band / (gradientBands - 1);
+            // Interpolate colors from highlight (top) to inner (bottom)
+            const color = this.lerpColor(neonColor.highlight, neonColor.inner, progress);
+            this.platformGraphics.fillStyle(applyFlicker(color));
+            this.platformGraphics.fillRect(wx, wy + band * bandHeight, windowWidth, bandHeight + 1);
+          }
 
-          // Bright center
-          this.platformGraphics.fillStyle(0xc07840);
-          this.platformGraphics.fillRect(wx + 6, wy + 6, windowWidth - 12, windowHeight - 12);
+          // Bright hot spot in upper portion
+          this.platformGraphics.fillStyle(applyFlicker(neonColor.highlight));
+          this.platformGraphics.fillRect(wx + 4, wy + 4, windowWidth - 8, windowHeight / 4);
 
-          // Highlight corner
-          this.platformGraphics.fillStyle(0xe0a060);
-          this.platformGraphics.fillRect(wx + 6, wy + 6, windowWidth / 3, windowHeight / 3);
+          // Extra bright highlight (white stays white, less affected by flicker)
+          this.platformGraphics.fillStyle(0xffffff, 0.15);
+          this.platformGraphics.fillRect(wx + 6, wy + 6, windowWidth / 3, windowHeight / 5);
 
-          // Window cross frame
-          this.platformGraphics.fillStyle(0x2a2a30);
+          // Window cross frame (dark)
+          this.platformGraphics.fillStyle(0x0a0a15);
           this.platformGraphics.fillRect(wx + windowWidth / 2 - 2, wy, 4, windowHeight);
           this.platformGraphics.fillRect(wx, wy + windowHeight / 2 - 2, windowWidth, 4);
         }
@@ -2530,128 +4188,262 @@ export class GameScene extends Phaser.Scene {
     }
   }
 
-  private drawTownhouse(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, worldX: number = 0): void {
-    // Draw brick pattern building body first
-    this.drawBrickWall(px, py + 30, pw, Math.min(height, 2000), colors, worldX);
-
-    // Peaked roof triangle with shading
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillTriangle(
-      px, py + 30,
-      px + pw / 2, py - 30,
-      px + pw, py + 30
-    );
-    this.platformGraphics.fillStyle(colors.roof);
-    this.platformGraphics.fillTriangle(
-      px + 4, py + 28,
-      px + pw / 2, py - 26,
-      px + pw - 4, py + 28
-    );
-
-    // Snow on peaked roof
-    this.platformGraphics.fillStyle(0xffffff);
-    this.platformGraphics.fillTriangle(
-      px + 10, py + 25,
-      px + pw / 2, py - 20,
-      px + pw - 10, py + 25
-    );
-
-    // Flat platform area with shading
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillRect(px, py, pw, 4);
-    this.platformGraphics.fillStyle(colors.roof);
-    this.platformGraphics.fillRect(px, py + 4, pw, 23);
-    this.platformGraphics.fillStyle(colors.highlight);
-    this.platformGraphics.fillRect(px, py + 27, pw, 3);
-
-    // Decorative trim
-    this.platformGraphics.fillStyle(0xffffff);
-    this.platformGraphics.fillRect(px, py + 28, pw, 4);
-
-    // Windows (smaller, residential style)
-    this.drawPixelWindows(px, py + 35, pw, height, colors, worldX);
-  }
-
   private drawClockTower(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, worldX: number = 0): void {
-    // Draw brick pattern building body first
-    this.drawBrickWall(px, py + 25, pw, Math.min(height, 2000), colors, worldX);
+    const sideWidth = 45;
+    const frontStartX = px + sideWidth;
+    const frontWidth = pw - sideWidth;
+    const roofHeight = 44; // Match standard building thickness
 
-    // Spire with shading
-    const spireWidth = Math.min(40, pw * 0.3);
-    const spireX = px + (pw - spireWidth) / 2;
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillTriangle(
-      spireX, py,
-      spireX + spireWidth / 2, py - 60,
-      spireX + spireWidth, py
-    );
-    this.platformGraphics.fillStyle(colors.roof);
-    this.platformGraphics.fillTriangle(
-      spireX + 3, py - 2,
-      spireX + spireWidth / 2, py - 56,
-      spireX + spireWidth - 3, py - 2
-    );
+    // === 3D SIDE PANEL ===
+    this.draw3DSidePanel(px, py + roofHeight, sideWidth, Math.min(height, 2000), colors, worldX);
 
-    // Snow on spire
-    this.platformGraphics.fillStyle(0xffffff);
-    this.platformGraphics.fillCircle(spireX + spireWidth / 2, py - 55, 8);
+    // Draw brick pattern building body (front face only)
+    this.drawBrickWall(frontStartX, py + roofHeight, frontWidth, Math.min(height, 2000), colors, worldX);
 
-    // Platform with shading
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillRect(px, py, pw, 4);
-    this.platformGraphics.fillStyle(colors.roof);
-    this.platformGraphics.fillRect(px, py + 4, pw, 18);
-    this.platformGraphics.fillStyle(colors.highlight);
-    this.platformGraphics.fillRect(px, py + 22, pw, 3);
+    // Trailing edge parameters
+    const trailingEdgeInset = 60;
 
-    // Organic snow on platform
-    this.drawOrganicSnow(px, py, pw, worldX);
+    // Helper to get right edge x at a given y position (interpolates from inset at top to full width at bottom)
+    const getRightEdgeX = (atY: number) => {
+      const t = (atY - py) / roofHeight; // 0 at top, 1 at bottom
+      return px + pw - trailingEdgeInset * (1 - t);
+    };
 
-    // Clock face
-    const clockSize = Math.min(60, pw * 0.5);
-    const clockX = px + (pw - clockSize) / 2;
-    const clockY = py + 50;
+    // Snow platform with trailing edge - gradient bands
+    const snowBands = 5;
+    const snowBandHeight = roofHeight / snowBands;
+    for (let i = 0; i < snowBands; i++) {
+      const t = i / (snowBands - 1);
+      const r = Math.floor(255 - t * 40);
+      const g = Math.floor(255 - t * 30);
+      const b = Math.floor(255 - t * 15);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
 
+      const bandY = py + i * snowBandHeight;
+      const bandYBottom = bandY + snowBandHeight + 1;
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(frontStartX, bandY);
+      this.platformGraphics.lineTo(getRightEdgeX(bandY), bandY);
+      this.platformGraphics.lineTo(getRightEdgeX(bandYBottom), bandYBottom);
+      this.platformGraphics.lineTo(frontStartX, bandYBottom);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Snow on leading edge - gradient bands matching standard building approach
+    const topDepth = 42; // Must match draw3DSidePanel
+    const sideWallTopY = py + roofHeight - topDepth;
+
+    // Helper to get left edge x at a given y (follows the diagonal bottom edge)
+    const getLeadingLeftX = (atY: number) => {
+      if (atY <= sideWallTopY) return px; // Above diagonal start, full width
+      // Diagonal from (px, sideWallTopY) to (frontStartX, py + roofHeight)
+      const t = (atY - sideWallTopY) / (py + roofHeight - sideWallTopY);
+      return px + t * sideWidth;
+    };
+
+    // Draw gradient bands for the leading edge snow
+    const edgeBands = 5;
+    const edgeBandHeight = roofHeight / edgeBands;
+    for (let i = 0; i < edgeBands; i++) {
+      const t = i / (edgeBands - 1);
+      const r = Math.floor(255 - t * 40);
+      const g = Math.floor(255 - t * 30);
+      const b = Math.floor(255 - t * 15);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
+
+      const bandY = py + i * edgeBandHeight;
+      const bandYBottom = bandY + edgeBandHeight + 1;
+
+      // Get left edge positions (follow diagonal where needed)
+      const leftXTop = getLeadingLeftX(bandY);
+      const leftXBottom = getLeadingLeftX(bandYBottom);
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(leftXTop, bandY);
+      this.platformGraphics.lineTo(frontStartX, bandY);
+      this.platformGraphics.lineTo(frontStartX, bandYBottom);
+      this.platformGraphics.lineTo(leftXBottom, bandYBottom);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Draw icicles
+    this.drawIcicles(frontStartX, py + roofHeight, frontWidth, worldX);
+
+    // Clock face (centered on front face) - large clock taking up ~4 window rows
+    const clockSize = Math.min(200, frontWidth * 0.85);
+    const clockCenterX = frontStartX + frontWidth / 2;
+    const clockCenterY = py + roofHeight + clockSize / 2 + 20;
+    const clockRadius = clockSize / 2;
+
+    // Outer rim (dark)
+    this.platformGraphics.fillStyle(0x2a2a2a);
+    this.platformGraphics.fillCircle(clockCenterX, clockCenterY, clockRadius);
+
+    // Clock face (cream/ivory)
     this.platformGraphics.fillStyle(0xfffff0);
-    this.platformGraphics.fillCircle(clockX + clockSize / 2, clockY + clockSize / 2, clockSize / 2);
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillCircle(clockX + clockSize / 2, clockY + clockSize / 2, clockSize / 2 - 4);
-    this.platformGraphics.fillStyle(0xfffff0);
-    this.platformGraphics.fillCircle(clockX + clockSize / 2, clockY + clockSize / 2, clockSize / 2 - 8);
+    this.platformGraphics.fillCircle(clockCenterX, clockCenterY, clockRadius - 8);
 
-    // Clock hands
+    // Inner shadow ring
+    this.platformGraphics.fillStyle(colors.shadow);
+    this.platformGraphics.fillCircle(clockCenterX, clockCenterY, clockRadius - 12);
+
+    // Inner clock face
+    this.platformGraphics.fillStyle(0xfffff0);
+    this.platformGraphics.fillCircle(clockCenterX, clockCenterY, clockRadius - 18);
+
+    // Hour markers
+    for (let i = 0; i < 12; i++) {
+      const angle = (i * 30 - 90) * Math.PI / 180;
+      const markerLength = i % 3 === 0 ? 15 : 8; // Longer markers at 12, 3, 6, 9
+      const markerWidth = i % 3 === 0 ? 4 : 2;
+      const outerR = clockRadius - 22;
+      const innerR = outerR - markerLength;
+
+      const x1 = clockCenterX + Math.cos(angle) * innerR;
+      const y1 = clockCenterY + Math.sin(angle) * innerR;
+      const x2 = clockCenterX + Math.cos(angle) * outerR;
+      const y2 = clockCenterY + Math.sin(angle) * outerR;
+
+      this.platformGraphics.lineStyle(markerWidth, 0x333333);
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(x1, y1);
+      this.platformGraphics.lineTo(x2, y2);
+      this.platformGraphics.strokePath();
+    }
+
+    // Clock hands for 1:00 AM
+    // Minute hand pointing to 12 (straight up)
+    const minuteAngle = -90 * Math.PI / 180;
+    const minuteLength = clockRadius - 35;
+    this.platformGraphics.lineStyle(4, 0x333333);
+    this.platformGraphics.beginPath();
+    this.platformGraphics.moveTo(clockCenterX, clockCenterY);
+    this.platformGraphics.lineTo(
+      clockCenterX + Math.cos(minuteAngle) * minuteLength,
+      clockCenterY + Math.sin(minuteAngle) * minuteLength
+    );
+    this.platformGraphics.strokePath();
+
+    // Hour hand pointing to 1 (30 degrees from 12)
+    const hourAngle = (-90 + 30) * Math.PI / 180;
+    const hourLength = clockRadius - 55;
+    this.platformGraphics.lineStyle(6, 0x333333);
+    this.platformGraphics.beginPath();
+    this.platformGraphics.moveTo(clockCenterX, clockCenterY);
+    this.platformGraphics.lineTo(
+      clockCenterX + Math.cos(hourAngle) * hourLength,
+      clockCenterY + Math.sin(hourAngle) * hourLength
+    );
+    this.platformGraphics.strokePath();
+
+    // Center cap
     this.platformGraphics.fillStyle(0x333333);
-    this.platformGraphics.fillRect(clockX + clockSize / 2 - 2, clockY + clockSize / 2 - 20, 4, 22);
-    this.platformGraphics.fillRect(clockX + clockSize / 2, clockY + clockSize / 2 - 2, 15, 4);
+    this.platformGraphics.fillCircle(clockCenterX, clockCenterY, 8);
 
-    // Windows below clock
-    this.drawPixelWindows(px, py + clockSize + 60, pw, height - clockSize - 60, colors, worldX);
+    // Reset line style
+    this.platformGraphics.lineStyle(0, 0);
+
+    // Windows below clock (centered in front face)
+    const clockBottom = clockCenterY + clockRadius + 20;
+    this.drawPixelWindows(frontStartX, clockBottom, frontWidth, height - (clockBottom - py - roofHeight), colors, worldX);
   }
 
   private drawHotel(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, hotelIndex: number, textIndex: number, worldX: number = 0): void {
-    // Draw brick pattern building body first
-    this.drawBrickWall(px, py + 25, pw, Math.min(height, 2000), colors, worldX);
+    const sideWidth = 45;
+    const frontStartX = px + sideWidth;
+    const frontWidth = pw - sideWidth;
+    const roofHeight = 44; // Match standard building thickness
 
-    // Rooftop with shading
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillRect(px, py, pw, 4);
-    this.platformGraphics.fillStyle(colors.roof);
-    this.platformGraphics.fillRect(px, py + 4, pw, 18);
-    this.platformGraphics.fillStyle(colors.highlight);
-    this.platformGraphics.fillRect(px, py + 22, pw, 3);
+    // === 3D SIDE PANEL ===
+    this.draw3DSidePanel(px, py + roofHeight, sideWidth, Math.min(height, 2000), colors, worldX);
 
-    // Organic snow on rooftop
-    this.drawOrganicSnow(px, py, pw, worldX);
+    // Draw brick pattern building body (front face only)
+    this.drawBrickWall(frontStartX, py + roofHeight, frontWidth, Math.min(height, 2000), colors, worldX);
 
-    // Wooden sign that covers top row of windows
-    const signWidth = Math.min(pw - 20, pw * 0.95);
-    const signX = Math.round(px + (pw - signWidth) / 2);
+    // Trailing edge parameters
+    const trailingEdgeInset = 60;
+
+    // Helper to get right edge x at a given y position (interpolates from inset at top to full width at bottom)
+    const getRightEdgeX = (atY: number) => {
+      const t = (atY - py) / roofHeight; // 0 at top, 1 at bottom
+      return px + pw - trailingEdgeInset * (1 - t);
+    };
+
+    // Snow platform with trailing edge - gradient bands
+    const snowBands = 5;
+    const bandHeight = roofHeight / snowBands;
+    for (let i = 0; i < snowBands; i++) {
+      const t = i / (snowBands - 1);
+      const r = Math.floor(255 - t * 40);
+      const g = Math.floor(255 - t * 30);
+      const b = Math.floor(255 - t * 15);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
+
+      const bandY = py + i * bandHeight;
+      const bandYBottom = bandY + bandHeight + 1;
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(frontStartX, bandY);
+      this.platformGraphics.lineTo(getRightEdgeX(bandY), bandY);
+      this.platformGraphics.lineTo(getRightEdgeX(bandYBottom), bandYBottom);
+      this.platformGraphics.lineTo(frontStartX, bandYBottom);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Snow on leading edge - gradient bands matching standard building approach
+    const topDepth = 42; // Must match draw3DSidePanel
+    const sideWallTopY = py + roofHeight - topDepth;
+
+    // Helper to get left edge x at a given y (follows the diagonal bottom edge)
+    const getLeadingLeftX = (atY: number) => {
+      if (atY <= sideWallTopY) return px; // Above diagonal start, full width
+      // Diagonal from (px, sideWallTopY) to (frontStartX, py + roofHeight)
+      const t = (atY - sideWallTopY) / (py + roofHeight - sideWallTopY);
+      return px + t * sideWidth;
+    };
+
+    // Draw gradient bands for the leading edge snow
+    const edgeBands = 5;
+    const edgeBandHeight = roofHeight / edgeBands;
+    for (let i = 0; i < edgeBands; i++) {
+      const t = i / (edgeBands - 1);
+      const r = Math.floor(255 - t * 40);
+      const g = Math.floor(255 - t * 30);
+      const b = Math.floor(255 - t * 15);
+      this.platformGraphics.fillStyle((r << 16) | (g << 8) | b);
+
+      const bandY = py + i * edgeBandHeight;
+      const bandYBottom = bandY + edgeBandHeight + 1;
+
+      // Get left edge positions (follow diagonal where needed)
+      const leftXTop = getLeadingLeftX(bandY);
+      const leftXBottom = getLeadingLeftX(bandYBottom);
+
+      this.platformGraphics.beginPath();
+      this.platformGraphics.moveTo(leftXTop, bandY);
+      this.platformGraphics.lineTo(frontStartX, bandY);
+      this.platformGraphics.lineTo(frontStartX, bandYBottom);
+      this.platformGraphics.lineTo(leftXBottom, bandYBottom);
+      this.platformGraphics.closePath();
+      this.platformGraphics.fillPath();
+    }
+
+    // Wooden sign that covers top row of windows (centered on front face)
+    const signWidth = Math.min(frontWidth - 20, frontWidth * 0.95);
+    const signX = Math.round(frontStartX + (frontWidth - signWidth) / 2);
     const signHeight = 80;
-    const signY = Math.round(py + 30);
+    const signY = Math.round(py + roofHeight + 5); // Position below roof
 
     // Draw wooden sign background with pixel art wear and hotel-specific tint color
     const signTintColor = this.hotelSignColors[hotelIndex % this.hotelSignColors.length];
     this.drawWoodenSignBackground(signX, signY, signWidth, signHeight, worldX + hotelIndex * 100, signTintColor);
+
+    // Draw icicles from roof edge (drawn after sign so they appear in front)
+    this.drawIcicles(frontStartX, py + roofHeight, frontWidth, worldX);
 
     // Hotel sign text
     const hotelName = this.hotelNames[hotelIndex % this.hotelNames.length];
@@ -2682,8 +4474,8 @@ export class GameScene extends Phaser.Scene {
     signText.setOrigin(0.5, 0.5);
     signText.setVisible(true);
 
-    // Windows - start below the sign
-    this.drawPixelWindows(px, py + 25 + signHeight + 10, pw, height - signHeight - 10, colors, worldX);
+    // Windows - start below the sign (centered in front face)
+    this.drawPixelWindows(frontStartX, py + roofHeight + signHeight + 10, frontWidth, height - signHeight - 10, colors, worldX);
   }
 
   private drawBillboard(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, bannerIndex: number, spriteIndex: number, worldX: number = 0): void {
@@ -2893,7 +4685,8 @@ export class GameScene extends Phaser.Scene {
 
   private drawTrain(px: number, py: number, pw: number, height: number, textIndex: number, worldX: number = 0): void {
     const trainHeight = 100; // Much taller train cars
-    const trainTop = py;
+    const snowDepth = 20; // Snow thickness on roof
+    const trainTop = py + snowDepth; // Train body starts below the snow
 
     // Bridge structure underneath - metal trestle style with pixel art shading
     // Main bridge beam with shading
@@ -2992,7 +4785,8 @@ export class GameScene extends Phaser.Scene {
       this.platformGraphics.fillRect(carX, trainTop + 6, carLength, 2);
 
       // Organic snow on car roof - use stable worldX + carIndex for seed
-      this.drawOrganicSnow(carX + 5, trainTop, carLength - 10, worldX + carIndex * 1000);
+      // Snow sits at py (collision level), train body is below at trainTop
+      this.drawOrganicSnow(carX + 5, py, carLength - 10, worldX + carIndex * 1000);
 
       // Car details - door with pixel art frame (adjusted for roof at trainTop)
       this.platformGraphics.fillStyle(0x4a1000); // Door recess shadow

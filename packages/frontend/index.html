@@ -153,18 +153,7 @@
         cursor: not-allowed;
       }
       .score-display {
-        position: fixed;
-        top: 12px;
-        right: 130px;
-        font-size: 20px;
-        color: #ffffff;
-        background: rgba(0, 0, 0, 0.25);
-        padding: 8px 16px;
-        border-radius: 8px;
-        z-index: 100;
-        display: flex;
-        gap: 16px;
-        align-items: center;
+        display: none; /* Hidden - using Phaser score display instead */
       }
       .pb-display {
         font-size: 14px;
@@ -1262,6 +1251,16 @@
       </div>
     </div>
     <div id="debug-panel" class="debug-panel"></div>
+    <script>
+      // Show debug panel only on localhost
+      (function() {
+        const isLocalhost = window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1';
+        if (isLocalhost) {
+          const debugPanel = document.getElementById('debug-panel');
+          if (debugPanel) debugPanel.style.display = 'block';
+        }
+      })();
+    </script>
     <div id="game-container"></div>
     <script>
       // Generate full-page snowflakes

@@ -107,8 +107,7 @@ export class GameSimulation {
 
     // Other types based on random
     const roll = this.rng.nextInt(0, 10);
-    if (roll < 3) return 'townhouse';
-    if (roll < 5) return 'hotel';
+    if (roll < 4) return 'hotel';
     return 'standard';
   }
 
@@ -215,8 +214,10 @@ export class GameSimulation {
   private generatePlatformsAhead(): void {
     const generateUntil = this.state.scrollX + C.GENERATE_AHEAD;
 
-    // Speed multiplier affects gap size (1.0 to 2.0 range)
+    // Speed multiplier affects difficulty (1.0 to 2.0 range)
+    // difficultyProgress: 0 at speed 1.0, 1 at speed 2.0
     const speedMultiplier = fromFixed(this.state.gameSpeed);
+    const difficultyProgress = Math.min(1, Math.max(0, speedMultiplier - 1));
 
     while (true) {
       const lastPlatform = this.state.platforms[this.state.platforms.length - 1];
@@ -224,12 +225,14 @@ export class GameSimulation {
 
       if (lastPlatformEnd > generateUntil) break;
 
-      // Generate gap - increases with speed
-      const baseMinGap = fromFixed(C.PLATFORM_MIN_GAP);
-      const baseMaxGap = fromFixed(C.PLATFORM_MAX_GAP);
-      const gapMultiplier = 1 + (speedMultiplier - 1) * 0.5; // Gaps grow 50% as fast as speed
-      const minGap = Math.floor(baseMinGap * gapMultiplier);
-      const maxGap = Math.floor(baseMaxGap * gapMultiplier);
+      // Generate gap - starts small, increases with difficulty
+      // Lerp between START and END values based on difficulty progress
+      const minGapStart = fromFixed(C.PLATFORM_MIN_GAP_START);
+      const maxGapStart = fromFixed(C.PLATFORM_MAX_GAP_START);
+      const minGapEnd = fromFixed(C.PLATFORM_MIN_GAP_END);
+      const maxGapEnd = fromFixed(C.PLATFORM_MAX_GAP_END);
+      const minGap = Math.floor(minGapStart + (minGapEnd - minGapStart) * difficultyProgress);
+      const maxGap = Math.floor(maxGapStart + (maxGapEnd - maxGapStart) * difficultyProgress);
       const gap = this.rng.nextInt(minGap, maxGap);
 
       const nextPlatformX = lastPlatformEnd + toFixed(gap);
@@ -240,11 +243,14 @@ export class GameSimulation {
         continue; // Skip normal platform generation, sequence was added
       }
 
-      // Generate platform width
-      const width = this.rng.nextInt(
-        fromFixed(C.PLATFORM_MIN_WIDTH),
-        fromFixed(C.PLATFORM_MAX_WIDTH)
-      );
+      // Generate platform width - starts wide, shrinks with difficulty
+      const minWidthStart = fromFixed(C.PLATFORM_MIN_WIDTH_START);
+      const maxWidthStart = fromFixed(C.PLATFORM_MAX_WIDTH_START);
+      const minWidthEnd = fromFixed(C.PLATFORM_MIN_WIDTH_END);
+      const maxWidthEnd = fromFixed(C.PLATFORM_MAX_WIDTH_END);
+      const minWidth = Math.floor(minWidthStart + (minWidthEnd - minWidthStart) * difficultyProgress);
+      const maxWidth = Math.floor(maxWidthStart + (maxWidthEnd - maxWidthStart) * difficultyProgress);
+      const width = this.rng.nextInt(minWidth, maxWidth);
 
       // Generate y position with high variance for interesting jumps
       const yVarianceRange = fromFixed(C.PLATFORM_Y_VARIANCE) * 1.5;

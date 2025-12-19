@@ -62,7 +62,13 @@ const GLOBAL_WINDOW_MS = 1000;
 
 // Track active runs per player (prevent hoarding run IDs)
 const activeRunsPerPlayer = new Map<string, Set<string>>();
+const activeRunLastActivity = new Map<string, number>(); // runId -> last activity timestamp
 const MAX_ACTIVE_RUNS_PER_PLAYER = 3;
+const ACTIVE_RUN_TIMEOUT_MS = 20 * 1000; // 20 seconds - runs without keep-alive are auto-cleaned
+
+// IP-based rate limiting for run starts
+const ipRateLimit = new Map<string, number>();
+const IP_RATE_LIMIT_WINDOW_MS = 2000; // 2 seconds between run starts per IP
 
 // Input size limits
 const MAX_INPUT_LENGTH = 50000; // Max ~14 minutes of gameplay at 60 ticks/sec
@@ -119,7 +125,66 @@ function checkSubmitRateLimit(pubkey: string): boolean {
   return true;
 }
 
+function getClientIP(req: express.Request): string {
+  // Check x-forwarded-for header (for proxies like fly.io)
+  const forwarded = req.headers['x-forwarded-for'];
+  if (forwarded) {
+    const ips = typeof forwarded === 'string' ? forwarded : forwarded[0];
+    return ips.split(',')[0].trim();
+  }
+  return req.ip || req.socket.remoteAddress || 'unknown';
+}
+
+function checkIPRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const lastStart = ipRateLimit.get(ip);
+
+  if (lastStart && now - lastStart < IP_RATE_LIMIT_WINDOW_MS) {
+    return false; // Rate limited
+  }
+
+  ipRateLimit.set(ip, now);
+
+  // Clean up old entries periodically
+  if (ipRateLimit.size > 1000) {
+    const cutoff = now - IP_RATE_LIMIT_WINDOW_MS * 10;
+    for (const [key, time] of ipRateLimit) {
+      if (time < cutoff) ipRateLimit.delete(key);
+    }
+  }
+
+  return true;
+}
+
+function cleanupStaleRuns(pubkey: string): number {
+  const now = Date.now();
+  const runs = activeRunsPerPlayer.get(pubkey);
+  if (!runs) return 0;
+
+  let cleaned = 0;
+  for (const runId of runs) {
+    const lastActivity = activeRunLastActivity.get(runId);
+    if (lastActivity && now - lastActivity > ACTIVE_RUN_TIMEOUT_MS) {
+      runs.delete(runId);
+      activeRunLastActivity.delete(runId);
+      cleaned++;
+    }
+  }
+
+  if (runs.size === 0) {
+    activeRunsPerPlayer.delete(pubkey);
+  }
+
+  return cleaned;
+}
+
 function trackActiveRun(pubkey: string, runId: string): boolean {
+  // First, clean up any stale runs for this player
+  const cleaned = cleanupStaleRuns(pubkey);
+  if (cleaned > 0) {
+    console.log(`[CLEANUP] Removed ${cleaned} stale runs for player ${pubkey.slice(0, 8)}...`);
+  }
+
   let runs = activeRunsPerPlayer.get(pubkey);
   if (!runs) {
     runs = new Set();
@@ -132,13 +197,29 @@ function trackActiveRun(pubkey: string, runId: string): boolean {
   }
 
   runs.add(runId);
+  activeRunLastActivity.set(runId, Date.now());
   return true;
+}
+
+function updateRunActivity(runId: string): boolean {
+  if (activeRunLastActivity.has(runId)) {
+    activeRunLastActivity.set(runId, Date.now());
+    return true;
+  }
+  return false;
+}
+
+function isRunActive(runId: string): boolean {
+  const lastActivity = activeRunLastActivity.get(runId);
+  if (!lastActivity) return false;
+  return Date.now() - lastActivity <= ACTIVE_RUN_TIMEOUT_MS;
 }
 
 function releaseActiveRun(pubkey: string, runId: string): void {
   const runs = activeRunsPerPlayer.get(pubkey);
   if (runs) {
     runs.delete(runId);
+    activeRunLastActivity.delete(runId);
     if (runs.size === 0) {
       activeRunsPerPlayer.delete(pubkey);
     }
@@ -146,8 +227,70 @@ function releaseActiveRun(pubkey: string, runId: string): void {
 }
 
 /**
+ * Cancel/release all active runs for a player
+ * DEVELOPMENT ONLY - disabled in production to prevent abuse
+ */
+app.post('/api/run/cancel', (req, res) => {
+  // Only allow on localhost (development) - prevent abuse in production
+  const isLocalhost = config.port === 3001 || process.env.NODE_ENV === 'development';
+  if (!isLocalhost) {
+    res.status(403).json({ error: 'Not available in production' });
+    return;
+  }
+
+  if (!checkGlobalRateLimit()) {
+    res.status(503).json({ error: 'Server busy' });
+    return;
+  }
+
+  const { player_pubkey } = req.body;
+
+  if (!player_pubkey || typeof player_pubkey !== 'string') {
+    res.status(400).json({ error: 'player_pubkey required' });
+    return;
+  }
+
+  const runs = activeRunsPerPlayer.get(player_pubkey);
+  const count = runs ? runs.size : 0;
+
+  if (runs) {
+    for (const runId of runs) {
+      activeRunLastActivity.delete(runId);
+    }
+    activeRunsPerPlayer.delete(player_pubkey);
+  }
+
+  console.log(`[CANCEL] Released ${count} active runs for player ${player_pubkey.slice(0, 8)}...`);
+  res.json({ released: count });
+});
+
+/**
+ * Keep-alive endpoint for active runs
+ * Frontend should call this every 10 seconds during gameplay
+ */
+app.post('/api/run/keepalive', (req, res) => {
+  if (!checkGlobalRateLimit()) {
+    res.status(503).json({ error: 'Server busy' });
+    return;
+  }
+
+  const { run_id } = req.body;
+
+  if (!run_id || typeof run_id !== 'string') {
+    res.status(400).json({ error: 'run_id required' });
+    return;
+  }
+
+  if (updateRunActivity(run_id)) {
+    res.json({ active: true });
+  } else {
+    res.status(410).json({ error: 'Run expired or not found', active: false });
+  }
+});
+
+/**
  * Start a new run
- * Returns run_id and seed
+ * Rate limited by IP to prevent abuse
  */
 app.post('/api/run/start', (req, res) => {
   // Global rate limit check first
@@ -164,7 +307,7 @@ app.post('/api/run/start', (req, res) => {
   }
 
   // Validate pubkey format (basic Stellar pubkey check)
-  if (player_pubkey.length < 10 || player_pubkey.length > 60) {
+  if (player_pubkey.length !== 56 || !player_pubkey.startsWith('G')) {
     res.status(400).json({ error: 'Invalid player_pubkey format' });
     return;
   }
@@ -177,6 +320,13 @@ app.post('/api/run/start', (req, res) => {
   // Validate discord name length
   if (discord_name.length < 2 || discord_name.length > 50) {
     res.status(400).json({ error: 'Discord name must be 2-50 characters' });
+    return;
+  }
+
+  // IP-based rate limit check
+  const clientIP = getClientIP(req);
+  if (!checkIPRateLimit(clientIP)) {
+    res.status(429).json({ error: 'Too many requests. Please wait before starting another run.' });
     return;
   }
 

@@ -22,10 +22,10 @@ export const PLAYER_HEIGHT_SLIDING = toFixed(45);
 export const PLAYER_START_X = toFixed(100);
 export const PLAYER_START_Y = toFixed(400);
 export const BASE_SPEED = fixedFromDecimal(6);           // base horizontal speed
-// Speed increment: to go from 1x to 2x (so 6 to 12) over 30 seconds at 120 ticks/sec
-// That's 3600 ticks, increment = 1.0 / 3600 = 0.000278 per tick
-// In fixed point: Math.round(0.000278 * 65536) = 18
-export const SPEED_INCREMENT = 18;                       // acceleration per tick (fixed-point)
+// Speed increment: to go from 1x to 2x (so 6 to 12) over ~39 seconds at 120 ticks/sec
+// That's ~4680 ticks, increment = 1.0 / 4680 = 0.000214 per tick
+// In fixed point: Math.round(0.000214 * 65536) = 14
+export const SPEED_INCREMENT = 14;                       // acceleration per tick (fixed-point)
 export const MAX_SPEED = fixedFromDecimal(60);           // max speed (not used for multiplier cap)
 export const JUMP_VELOCITY = fixedFromDecimal(-18);      // jump velocity
 export const GRAVITY = fixedFromDecimal(0.45);           // gravity per tick
@@ -51,12 +51,18 @@ export const SLOWDOWN_RECOVERY_RATE = fixedFromDecimal(0.025); // how fast speed
 export const FAST_FALL_GRAVITY = fixedFromDecimal(2.0);  // much stronger gravity when holding down
 export const FAST_FALL_MAX_SPEED = fixedFromDecimal(30); // higher terminal velocity for fast fall
 
-// Platform generation (wider platforms, bigger gaps for zoomed in view)
-export const PLATFORM_MIN_WIDTH = toFixed(300);
-export const PLATFORM_MAX_WIDTH = toFixed(600);
-export const PLATFORM_MIN_GAP = toFixed(250);
-export const PLATFORM_MAX_GAP = toFixed(450);
-export const PLATFORM_Y_VARIANCE = toFixed(200);  // very high variance between platforms
+// Platform generation - initial values (start easy, get harder via simulation.ts)
+// At start: wider platforms (400-700), smaller gaps (150-300)
+// At max speed: narrower platforms (250-500), larger gaps (300-500)
+export const PLATFORM_MIN_WIDTH_START = toFixed(400);    // wider at start
+export const PLATFORM_MAX_WIDTH_START = toFixed(700);
+export const PLATFORM_MIN_WIDTH_END = toFixed(250);      // narrower at max speed
+export const PLATFORM_MAX_WIDTH_END = toFixed(500);
+export const PLATFORM_MIN_GAP_START = toFixed(150);      // closer at start
+export const PLATFORM_MAX_GAP_START = toFixed(300);
+export const PLATFORM_MIN_GAP_END = toFixed(300);        // further apart at max speed
+export const PLATFORM_MAX_GAP_END = toFixed(500);
+export const PLATFORM_Y_VARIANCE = toFixed(200);         // very high variance between platforms
 
 // Obstacles
 export const OBSTACLE_WIDTH = toFixed(24);

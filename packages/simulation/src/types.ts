@@ -21,7 +21,7 @@ export const EMPTY_INPUT: Input = {
 /**
  * Building types for visual variation
  */
-export type BuildingType = 'standard' | 'townhouse' | 'clocktower' | 'hotel' | 'billboard' | 'billboard-top' | 'train';
+export type BuildingType = 'standard' | 'clocktower' | 'hotel' | 'billboard' | 'billboard-top' | 'train';
 
 /**
  * Platform/rooftop in the game world
