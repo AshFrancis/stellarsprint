@@ -3054,7 +3054,7 @@ export class GameScene extends Phaser.Scene {
 
   // Create the radial gradient vignette texture
   private createVignetteTexture(): void {
-    const ctx = this.vignetteCanvas.getContext('2d')!;
+    const ctx = this.vignetteCanvas.getContext('2d', { willReadFrequently: true })!;
     const size = this.vignetteCanvas.width;
     const centerX = size / 2;
     const centerY = size / 2;

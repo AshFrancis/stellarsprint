@@ -452,6 +452,33 @@ export function getPlayerPersonalBestAllTime(pubkey: string): number {
   return stats?.personalBestAllTime ?? 0;
 }
 
+export function resetPlayerScore(pubkey: string, newScore: number = 0): boolean {
+  const stats = playerStats.get(pubkey);
+  if (!stats) return false;
+
+  stats.personalBestThisEpoch = newScore;
+  stats.personalBestAllTime = newScore;
+
+  // Persist to database
+  statements.upsertPlayerStats.run({
+    pubkey: stats.pubkey,
+    discord_name: stats.discordName,
+    personal_best_all_time: stats.personalBestAllTime,
+    personal_best_this_epoch: stats.personalBestThisEpoch,
+    total_deaths: stats.totalDeaths,
+    total_distance_meters: stats.totalDistanceMeters,
+    total_jumps: stats.totalJumps,
+    total_dashes: stats.totalDashes,
+    total_double_jumps: stats.totalDoubleJumps,
+    run_count: stats.runCount,
+    real_run_count: stats.realRunCount,
+    last_played_at: stats.lastPlayedAt,
+    created_at: stats.createdAt,
+  });
+
+  return true;
+}
+
 export function getAllPlayerStats(): PlayerStats[] {
   return Array.from(playerStats.values()).sort(
     (a, b) => b.personalBestThisEpoch - a.personalBestThisEpoch

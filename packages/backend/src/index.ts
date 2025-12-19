@@ -31,6 +31,7 @@ import {
   getAvailableReplays,
   decompressInputs,
   loadFromDatabase,
+  resetPlayerScore,
 } from './store.js';
 import { verifyRun } from './verify.js';
 import { config } from './config.js';
@@ -874,6 +875,48 @@ async function syncRoundFromContract(): Promise<void> {
     console.error('[SYNC] Failed to sync round:', err);
   }
 }
+
+/**
+ * Admin endpoint to reset a player's score
+ */
+app.post('/api/admin/reset-score', (req, res) => {
+  const { pubkey, admin_secret, new_score } = req.body;
+
+  // Verify admin secret
+  if (admin_secret !== config.soroban.adminSecret) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+
+  if (!pubkey) {
+    res.status(400).json({ error: 'pubkey required' });
+    return;
+  }
+
+  const stats = getPlayerStats(pubkey);
+  if (!stats) {
+    res.status(404).json({ error: 'Player not found' });
+    return;
+  }
+
+  const score = new_score ?? 0;
+
+  // Reset the player's score
+  const success = resetPlayerScore(pubkey, score);
+  if (!success) {
+    res.status(500).json({ error: 'Failed to reset score' });
+    return;
+  }
+
+  console.log(`[ADMIN] Reset score for ${pubkey} (${stats.discordName}) to ${score}`);
+
+  res.json({
+    success: true,
+    pubkey,
+    discordName: stats.discordName,
+    new_score: score,
+  });
+});
 
 app.listen(PORT, async () => {
   console.log(`Santa's Stellar Sprint backend running on port ${PORT}`);
