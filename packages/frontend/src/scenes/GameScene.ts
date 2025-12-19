@@ -17,6 +17,10 @@ export class GameScene extends Phaser.Scene {
   private runId: string = '';
   private seedHex: string = '';
 
+  // Pre-allocated input pool to avoid GC spikes (pool size = max expected run length in ticks)
+  private inputPool: Input[] = [];
+  private inputPoolIndex: number = 0;
+
   // Input state
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
   private spaceKey!: Phaser.Input.Keyboard.Key;
@@ -34,7 +38,6 @@ export class GameScene extends Phaser.Scene {
 
   // Cached static sky texture (regenerated on resize only)
   private skyTexture!: Phaser.GameObjects.RenderTexture;
-  private skyImage!: Phaser.GameObjects.Image;
   private glowGraphics!: Phaser.GameObjects.Graphics; // Glow effect around Santa
   private foregroundSnowGraphics!: Phaser.GameObjects.Graphics; // Screen-fixed foreground snow layer
   private vignetteSprite!: Phaser.GameObjects.Image; // Radial gradient vignette centered on Santa
@@ -279,6 +282,13 @@ export class GameScene extends Phaser.Scene {
     this.dKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.D);
     this.sKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.S);
     this.escKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
+
+    // Pre-allocate input pool to avoid GC spikes during gameplay (10000 ticks = ~83 seconds at 120Hz)
+    this.inputPool = [];
+    for (let i = 0; i < 10000; i++) {
+      this.inputPool.push({ left: false, right: false, jump: false, slide: false });
+    }
+    this.inputPoolIndex = 0;
 
     // Create graphics objects (order matters for layering)
     // Sky (cached) -> Background -> Buildings -> Vignette -> Glow -> Player (player in front)
@@ -1196,6 +1206,7 @@ export class GameScene extends Phaser.Scene {
     });
 
     this.inputs = [];
+    this.inputPoolIndex = 0;
     this.accumulator = 0;
 
     // Position camera based on simulation's initial player position
@@ -1255,6 +1266,7 @@ export class GameScene extends Phaser.Scene {
 
       // Reset inputs for fresh run
       this.inputs = [];
+      this.inputPoolIndex = 0;
       this.accumulator = 0;
 
       // Reset score display for new run
@@ -1360,6 +1372,7 @@ export class GameScene extends Phaser.Scene {
     });
 
     this.inputs = [];
+    this.inputPoolIndex = 0;
     this.accumulator = 0;
 
     // Position camera based on simulation's initial player position
@@ -1491,8 +1504,14 @@ export class GameScene extends Phaser.Scene {
       this.currentInput.jump = this.cursors.up?.isDown || this.spaceKey.isDown || this.wKey.isDown;
       this.currentInput.slide = this.cursors.down?.isDown || this.sKey.isDown;
 
-      // Record input (copy to avoid mutation issues)
-      this.inputs.push({ ...this.currentInput });
+      // Record input using pre-allocated pool (no GC allocation)
+      const poolInput = this.inputPool[this.inputPoolIndex];
+      poolInput.left = this.currentInput.left;
+      poolInput.right = this.currentInput.right;
+      poolInput.jump = this.currentInput.jump;
+      poolInput.slide = this.currentInput.slide;
+      this.inputs.push(poolInput);
+      this.inputPoolIndex = (this.inputPoolIndex + 1) % this.inputPool.length;
 
       // Advance simulation
       const alive = this.simulation.tick(this.currentInput);
@@ -2226,8 +2245,8 @@ export class GameScene extends Phaser.Scene {
     // Clear dynamic background graphics (static sky is cached in skyTexture)
     this.backgroundGraphics.clear();
 
-    // Neon city glow at horizon - stronger gradient for neon ambience (camera-dependent)
-    const horizonY = screenH * 0.45 + cameraOffsetY * 0.05;
+    // Neon city glow at horizon - stronger gradient for neon ambience (minimal camera movement)
+    const horizonY = screenH * 0.45 + cameraOffsetY * 0.008;
     const glowHeight = 260;
     for (let i = 0; i < this.horizonGlowColors.length; i++) {
       const bandY = horizonY - glowHeight + (i * glowHeight / this.horizonGlowColors.length);
@@ -2249,135 +2268,71 @@ export class GameScene extends Phaser.Scene {
     // NOTE: Bokeh orbs are now cached in skyTexture
 
     // Layer 1: Far distant mountains (smallest, darkest)
+    // Draw two copies for seamless wrapping - one exits left as another enters from right
     const far2Parallax = scrollX * 0.008;
     const far2BaseY = screenH * 0.38 + cameraOffsetY * 0.01;
-    const far2X = -(far2Parallax % 1200);
+    const far2Wrap = 1200;
+    const far2X = -(far2Parallax % far2Wrap);
     const far2Peaks = [
       { x: 0.15, h: 0.5 }, { x: 0.35, h: 0.7 }, { x: 0.55, h: 0.55 }, { x: 0.8, h: 0.65 },
     ];
     this.drawJaggedMountain(far2X, far2BaseY, far2Peaks, 0x101218, screenW + 300, 3, 111);
     this.drawMountainLights(far2X, far2BaseY, far2Peaks, screenW + 300, 8, 111, 0.3);
+    this.drawJaggedMountain(far2X + far2Wrap, far2BaseY, far2Peaks, 0x101218, screenW + 300, 3, 111);
+    this.drawMountainLights(far2X + far2Wrap, far2BaseY, far2Peaks, screenW + 300, 8, 111, 0.3);
 
     // Layer 2: Far mountains
     const farParallax = scrollX * 0.012;
     const farBaseY = screenH * 0.4 + cameraOffsetY * 0.015;
-    const farX = -(farParallax % 1000);
+    const farWrap = 1000;
+    const farX = -(farParallax % farWrap);
     const farPeaks = [
       { x: 0.1, h: 0.6 }, { x: 0.3, h: 0.85 }, { x: 0.5, h: 0.65 }, { x: 0.7, h: 0.75 }, { x: 0.9, h: 0.5 },
     ];
     this.drawJaggedMountain(farX, farBaseY, farPeaks, 0x141620, screenW + 250, 4, 222);
     this.drawMountainLights(farX, farBaseY, farPeaks, screenW + 250, 12, 222, 0.4);
+    this.drawJaggedMountain(farX + farWrap, farBaseY, farPeaks, 0x141620, screenW + 250, 4, 222);
+    this.drawMountainLights(farX + farWrap, farBaseY, farPeaks, screenW + 250, 12, 222, 0.4);
 
     // Layer 3: Mid mountains (larger, more detail)
     const midParallax = scrollX * 0.018;
     const midBaseY = screenH * 0.42 + cameraOffsetY * 0.025;
-    const midX = -(midParallax % 900);
+    const midWrap = 900;
+    const midX = -(midParallax % midWrap);
     const midPeaks = [
       { x: 0.2, h: 0.75 }, { x: 0.45, h: 0.95 }, { x: 0.65, h: 0.7 }, { x: 0.85, h: 0.8 },
     ];
     this.drawJaggedMountain(midX, midBaseY, midPeaks, 0x181a28, screenW + 200, 5, 333);
     this.drawMountainLights(midX, midBaseY, midPeaks, screenW + 200, 18, 333, 0.5);
+    this.drawJaggedMountain(midX + midWrap, midBaseY, midPeaks, 0x181a28, screenW + 200, 5, 333);
+    this.drawMountainLights(midX + midWrap, midBaseY, midPeaks, screenW + 200, 18, 333, 0.5);
 
     // Layer 4: Near mountains (closest, most detail)
     const nearParallax = scrollX * 0.025;
     const nearBaseY = screenH * 0.44 + cameraOffsetY * 0.035;
-    const nearX = -(nearParallax % 800);
+    const nearWrap = 800;
+    const nearX = -(nearParallax % nearWrap);
     const nearPeaks = [
       { x: 0.15, h: 0.7 }, { x: 0.4, h: 1.0 }, { x: 0.6, h: 0.8 }, { x: 0.8, h: 0.85 },
     ];
     this.drawJaggedMountain(nearX, nearBaseY, nearPeaks, 0x1c1e30, screenW + 150, 6, 444);
     this.drawMountainLights(nearX, nearBaseY, nearPeaks, screenW + 150, 25, 444, 0.6);
+    this.drawJaggedMountain(nearX + nearWrap, nearBaseY, nearPeaks, 0x1c1e30, screenW + 150, 6, 444);
+    this.drawMountainLights(nearX + nearWrap, nearBaseY, nearPeaks, screenW + 150, 25, 444, 0.6);
 
     // Low fog in front of mountains
     this.backgroundGraphics.fillStyle(0x2a2f4f, 0.2);
     this.backgroundGraphics.fillRect(0, nearBaseY - 30, screenW, 100)
 
-    // Neon radio tower (ovals, triangles, spheres, rectangles)
-    const towerParallax = scrollX * 0.03;
-    const towerX = screenW * 0.14 - (towerParallax % 600);
+    // Neon radio tower - fixed position with parallax (slow, distant)
+    const towerParallax = scrollX * 0.015;
+    const towerX = 500 - towerParallax;
     const towerBaseY = screenH * 0.44 + cameraOffsetY * 0.04;
     const towerHeight = screenH * 0.46;
-    const towerTopY = towerBaseY - towerHeight;
-
-    // Main shaft (rect + inner neon)
-    this.backgroundGraphics.fillStyle(0x222436);
-    this.backgroundGraphics.fillRect(towerX - 7, towerTopY + 20, 14, towerHeight - 10);
-    this.backgroundGraphics.fillStyle(0xff6bb5, 0.85);
-    this.backgroundGraphics.fillRect(towerX - 3, towerTopY + 30, 6, towerHeight - 30);
-    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
-    this.backgroundGraphics.fillRect(towerX - 2, towerTopY + 40, 4, towerHeight * 0.6);
-
-    // Wide deck (oval)
-    const deckY = towerTopY + towerHeight * 0.45;
-    const deckW = 64;
-    const deckH = 22;
-    this.backgroundGraphics.fillStyle(0x2b2d40);
-    this.backgroundGraphics.fillEllipse(towerX, deckY, deckW, deckH);
-    this.backgroundGraphics.fillStyle(0x1f2132);
-    this.backgroundGraphics.fillEllipse(towerX, deckY + 3, deckW - 10, deckH - 8);
-    this.backgroundGraphics.fillStyle(0x66ccff, 0.85);
-    this.backgroundGraphics.fillRect(towerX - 24, deckY - 2, 48, 4);
-
-    // Lower ring (oval)
-    const lowerRingY = deckY + 18;
-    this.backgroundGraphics.fillStyle(0x2a2c3d);
-    this.backgroundGraphics.fillEllipse(towerX, lowerRingY, 52, 16);
-    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
-    this.backgroundGraphics.fillRect(towerX - 18, lowerRingY - 2, 36, 4);
-
-    // Upper small cap (oval dome)
-    const capY = deckY - 16;
-    this.backgroundGraphics.fillStyle(0x2b2d40);
-    this.backgroundGraphics.fillEllipse(towerX, capY, 38, 14);
-    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
-    this.backgroundGraphics.fillRect(towerX - 12, capY - 1, 24, 3);
-
-    // Spire (stacked triangles) + top sphere
-    const spireBaseY = capY - 8;
-    this.backgroundGraphics.fillStyle(0x2b2d40);
-    this.backgroundGraphics.beginPath();
-    this.backgroundGraphics.moveTo(towerX - 6, spireBaseY);
-    this.backgroundGraphics.lineTo(towerX + 6, spireBaseY);
-    this.backgroundGraphics.lineTo(towerX + 3, spireBaseY - 16);
-    this.backgroundGraphics.lineTo(towerX - 3, spireBaseY - 16);
-    this.backgroundGraphics.closePath();
-    this.backgroundGraphics.fillPath();
-
-    const spireMidY = spireBaseY - 18;
-    this.backgroundGraphics.fillStyle(0x2b2d40);
-    this.backgroundGraphics.beginPath();
-    this.backgroundGraphics.moveTo(towerX - 5, spireMidY);
-    this.backgroundGraphics.lineTo(towerX + 5, spireMidY);
-    this.backgroundGraphics.lineTo(towerX + 2, spireMidY - 12);
-    this.backgroundGraphics.lineTo(towerX - 2, spireMidY - 12);
-    this.backgroundGraphics.closePath();
-    this.backgroundGraphics.fillPath();
-
-    // Spire glow nodes
-    this.backgroundGraphics.fillStyle(0xff7ab5, 0.75);
-    this.backgroundGraphics.fillCircle(towerX, spireBaseY - 6, 3);
-    this.backgroundGraphics.fillStyle(0xff7ab5, 0.6);
-    this.backgroundGraphics.fillCircle(towerX, spireMidY - 6, 2);
-
-    // Top sphere with beacon glow
-    const topSphereY = spireMidY - 12;
-    this.backgroundGraphics.fillStyle(0xff7ab5, 0.9);
-    this.backgroundGraphics.fillCircle(towerX, topSphereY, 4);
-    const beaconBlink = Math.sin(this.flickerTime * 3) > 0;
-    if (beaconBlink) {
-      this.backgroundGraphics.fillStyle(0xff9ccd, 0.35);
-      this.backgroundGraphics.fillCircle(towerX, topSphereY, 10);
-      this.backgroundGraphics.fillStyle(0xffb5dd, 0.2);
-      this.backgroundGraphics.fillCircle(towerX, topSphereY, 16);
+    // Only draw if visible
+    if (towerX > -100 && towerX < screenW + 100) {
+      this.drawRadioTower(towerX, towerBaseY, towerHeight);
     }
-
-    // Glow column behind tower (cap at beacon height)
-    const glowTopY = topSphereY - 2;
-    const towerGlowHeight = towerBaseY - glowTopY + 40;
-    this.backgroundGraphics.fillStyle(0x5aa6ff, 0.16);
-    this.backgroundGraphics.fillRect(towerX - 26, glowTopY, 52, towerGlowHeight);
-    this.backgroundGraphics.fillStyle(0xff5ab0, 0.12);
-    this.backgroundGraphics.fillRect(towerX - 14, glowTopY + 8, 28, towerGlowHeight - 20);
 
     // FAR background layer - very dark silhouettes (parallax 0.05)
     const farParallaxX = scrollX * 0.05;
@@ -2392,7 +2347,7 @@ export class GameScene extends Phaser.Scene {
       const buildingHeight = 150 + ((buildingIndex * 47) % 200);
       const buildingWidth = 180 + ((buildingIndex * 29) % 120);
       const baseY = screenH * 0.45 + cameraOffsetY * 0.05;
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 800);
+      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 300);
     }
     // Haze in front of far layer (full height, stronger near horizon)
     const farLayerY = screenH * 0.45 + cameraOffsetY * 0.05;
@@ -2431,84 +2386,30 @@ export class GameScene extends Phaser.Scene {
 
       const baseY = screenH * 0.5 + cameraOffsetY * 0.1;
       const roofY = baseY - buildingHeight;
-
-      // 3D dimensions (same structure as foreground)
-      const midSideWidth = 18;
-      const midTopDepth = 10; // How far the left edge extends UP
       const midSnowDepth = 10;
-      const midTrailingInset = 25;
-      const frontStartX = buildingX + midSideWidth;
-      const sideTopY = roofY - midTopDepth; // Left edge is HIGHER than right
 
-      // Building body
+      // Building body - extends to bottom of viewport
       this.backgroundGraphics.fillStyle(0x12121a);
-      this.backgroundGraphics.fillRect(frontStartX, roofY, buildingWidth - midSideWidth, buildingHeight + 800);
+      this.backgroundGraphics.fillRect(buildingX, roofY, buildingWidth, screenH + 300 - roofY);
 
-      // Side panel with gradient - diagonal from (buildingX, sideTopY) to (frontStartX, roofY)
-      for (let g = 0; g < 4; g++) {
-        const t = g / 4;
-        const tNext = (g + 1) / 4;
-        const brightness = 0.25 + t * 0.5;
-        const r = Math.floor(0x18 * brightness);
-        const gb = Math.floor(0x20 * brightness);
-        this.backgroundGraphics.fillStyle((r << 16) | (r << 8) | gb);
-        const x1 = buildingX + midSideWidth * t;
-        const x2 = buildingX + midSideWidth * tNext;
-        // Diagonal top: goes from sideTopY (at left) DOWN to roofY (at right)
-        const topY1 = sideTopY + midTopDepth * t;
-        const topY2 = sideTopY + midTopDepth * tNext;
-        this.backgroundGraphics.beginPath();
-        this.backgroundGraphics.moveTo(x1, topY1);
-        this.backgroundGraphics.lineTo(x2, topY2);
-        this.backgroundGraphics.lineTo(x2, baseY + 800);
-        this.backgroundGraphics.lineTo(x1, baseY + 800);
-        this.backgroundGraphics.closePath();
-        this.backgroundGraphics.fillPath();
-      }
-
-      // Snow on leading edge - triangle from main roof corner down to diagonal edge
+      // Snow on rooftop
       this.backgroundGraphics.fillStyle(0xf0f0f8);
-      this.backgroundGraphics.beginPath();
-      this.backgroundGraphics.moveTo(frontStartX, roofY - midSnowDepth);   // Top-right (meets main roof snow)
-      this.backgroundGraphics.lineTo(frontStartX, roofY);                  // Bottom-right (roof level)
-      this.backgroundGraphics.lineTo(buildingX, sideTopY);                 // Bottom-left (at diagonal edge corner)
-      this.backgroundGraphics.closePath();
-      this.backgroundGraphics.fillPath();
+      this.backgroundGraphics.fillRect(buildingX, roofY - midSnowDepth, buildingWidth, midSnowDepth);
 
-      // Snow on main rooftop
-      this.backgroundGraphics.fillStyle(0xf0f0f8);
-      this.backgroundGraphics.fillRect(frontStartX, roofY - midSnowDepth, buildingWidth - midSideWidth - midTrailingInset, midSnowDepth);
-      // Trailing edge snow (angled inward at top)
-      this.backgroundGraphics.beginPath();
-      this.backgroundGraphics.moveTo(buildingX + buildingWidth - midTrailingInset, roofY - midSnowDepth);
-      this.backgroundGraphics.lineTo(buildingX + buildingWidth, roofY);
-      this.backgroundGraphics.lineTo(buildingX + buildingWidth - midTrailingInset, roofY);
-      this.backgroundGraphics.closePath();
-      this.backgroundGraphics.fillPath();
-
-      // Window grid with static neon colors (no flickering for perf - too distant to notice)
-      const midMaxRows = Math.ceil((screenH - (baseY - buildingHeight)) / 40);
+      // Window grid - simplified (no glow bloom, just windows)
+      // Windows extend from roof down to bottom of screen
+      const windowStartY = roofY + 20;
+      const midMaxRows = Math.ceil((screenH + 100 - windowStartY) / 40);
       for (let wy = 0; wy < midMaxRows; wy++) {
+        const windowY = windowStartY + wy * 40;
+        if (windowY > screenH + 50) break; // Stop if below viewport
         for (let wx = 0; wx < buildingWidth / 35; wx++) {
-          const windowX = buildingX + 15 + wx * 35;
+          const windowX = buildingX + 10 + wx * 35;
           if (windowX + 12 > buildingX + buildingWidth - 10) continue;
           if ((buildingIndex + wx + wy) % 3 !== 0) {
-            // Pick neon color (static, no flickering for background buildings)
             const colorIdx = (buildingIndex + wx * 3 + wy * 7) % bgNeonColors.length;
-            const color = bgNeonColors[colorIdx];
-            // Window glow bloom
-            this.backgroundGraphics.fillStyle(color, 0.18);
-            this.backgroundGraphics.fillRect(
-              windowX - 2,
-              baseY - buildingHeight + 18 + wy * 40,
-              16, 20
-            );
-            this.backgroundGraphics.fillStyle(color);
-            this.backgroundGraphics.fillRect(
-              windowX,
-              baseY - buildingHeight + 20 + wy * 40,
-              12, 16
-            );
+            this.backgroundGraphics.fillStyle(bgNeonColors[colorIdx]);
+            this.backgroundGraphics.fillRect(windowX, windowY, 12, 16);
           }
         }
       }
@@ -2550,87 +2451,34 @@ export class GameScene extends Phaser.Scene {
       const baseY = screenH * 0.55 + cameraOffsetY * 0.15;
       const nearRoofY = baseY - buildingHeight;
 
-      // 3D dimensions (same structure as foreground)
-      const nearSideWidth = 22;
-      const nearTopDepth = 12; // How far the left edge extends UP
       const nearSnowDepth = 12;
-      const nearTrailingInset = 30;
-      const nearFrontStartX = buildingX + nearSideWidth;
-      const nearSideTopY = nearRoofY - nearTopDepth; // Left edge is HIGHER than right
 
-      // Building body
+      // Building body - extends to bottom of viewport
       this.backgroundGraphics.fillStyle(0x161620);
-      this.backgroundGraphics.fillRect(nearFrontStartX, nearRoofY, buildingWidth - nearSideWidth, buildingHeight + 800);
+      this.backgroundGraphics.fillRect(buildingX, nearRoofY, buildingWidth, screenH + 300 - nearRoofY);
 
-      // Side panel with gradient - diagonal from (buildingX, nearSideTopY) to (nearFrontStartX, nearRoofY)
-      for (let g = 0; g < 4; g++) {
-        const t = g / 4;
-        const tNext = (g + 1) / 4;
-        const brightness = 0.25 + t * 0.5;
-        const r = Math.floor(0x1c * brightness);
-        const gb = Math.floor(0x24 * brightness);
-        this.backgroundGraphics.fillStyle((r << 16) | (r << 8) | gb);
-        const x1 = buildingX + nearSideWidth * t;
-        const x2 = buildingX + nearSideWidth * tNext;
-        // Diagonal top: goes from nearSideTopY (at left) DOWN to nearRoofY (at right)
-        const topY1 = nearSideTopY + nearTopDepth * t;
-        const topY2 = nearSideTopY + nearTopDepth * tNext;
-        this.backgroundGraphics.beginPath();
-        this.backgroundGraphics.moveTo(x1, topY1);
-        this.backgroundGraphics.lineTo(x2, topY2);
-        this.backgroundGraphics.lineTo(x2, baseY + 800);
-        this.backgroundGraphics.lineTo(x1, baseY + 800);
-        this.backgroundGraphics.closePath();
-        this.backgroundGraphics.fillPath();
-      }
-
-      // Snow on leading edge - triangle from main roof corner down to diagonal edge
+      // Snow on rooftop
       this.backgroundGraphics.fillStyle(0xf8f8ff);
-      this.backgroundGraphics.beginPath();
-      this.backgroundGraphics.moveTo(nearFrontStartX, nearRoofY - nearSnowDepth); // Top-right (meets main roof snow)
-      this.backgroundGraphics.lineTo(nearFrontStartX, nearRoofY);                  // Bottom-right (roof level)
-      this.backgroundGraphics.lineTo(buildingX, nearSideTopY);                     // Bottom-left (at diagonal edge corner)
-      this.backgroundGraphics.closePath();
-      this.backgroundGraphics.fillPath();
+      this.backgroundGraphics.fillRect(buildingX, nearRoofY - nearSnowDepth, buildingWidth, nearSnowDepth);
 
-      // Snow on main rooftop
-      this.backgroundGraphics.fillStyle(0xf8f8ff);
-      this.backgroundGraphics.fillRect(nearFrontStartX, nearRoofY - nearSnowDepth, buildingWidth - nearSideWidth - nearTrailingInset, nearSnowDepth);
-      // Trailing edge snow (angled inward at top)
-      this.backgroundGraphics.beginPath();
-      this.backgroundGraphics.moveTo(buildingX + buildingWidth - nearTrailingInset, nearRoofY - nearSnowDepth);
-      this.backgroundGraphics.lineTo(buildingX + buildingWidth, nearRoofY);
-      this.backgroundGraphics.lineTo(buildingX + buildingWidth - nearTrailingInset, nearRoofY);
-      this.backgroundGraphics.closePath();
-      this.backgroundGraphics.fillPath();
-
-      // Window grid with static neon colors (no flickering for perf - too distant to notice)
-      const nearMaxRows = Math.ceil((screenH - (baseY - buildingHeight)) / 35);
+      // Window grid - simplified (no glow bloom, just windows)
+      // Windows extend from roof down to bottom of screen
+      const nearWindowStartY = nearRoofY + 15;
+      const nearMaxRows = Math.ceil((screenH + 100 - nearWindowStartY) / 35);
       for (let wy = 0; wy < nearMaxRows; wy++) {
-        for (let wx = 0; wx < (buildingWidth - 30) / 30; wx++) {
-          const windowX = buildingX + 25 + wx * 30;
+        const windowY = nearWindowStartY + wy * 35;
+        if (windowY > screenH + 50) break; // Stop if below viewport
+        for (let wx = 0; wx < (buildingWidth - 20) / 30; wx++) {
+          const windowX = buildingX + 15 + wx * 30;
           if (windowX + 14 > buildingX + buildingWidth - 10) continue;
           const lit = (buildingIndex + wx + wy * 2) % 4 !== 0;
           if (lit) {
-            // Pick neon color (static, no flickering for background buildings)
             const colorIdx = (buildingIndex + wx * 5 + wy * 11) % nearNeonColors.length;
-            const color = nearNeonColors[colorIdx];
-            // Window glow bloom
-            this.backgroundGraphics.fillStyle(color, 0.25);
-            this.backgroundGraphics.fillRect(
-              windowX - 3,
-              baseY - buildingHeight + 12 + wy * 35,
-              20, 24
-            );
-            this.backgroundGraphics.fillStyle(color);
+            this.backgroundGraphics.fillStyle(nearNeonColors[colorIdx]);
           } else {
             this.backgroundGraphics.fillStyle(0x0a0a12);
           }
-          this.backgroundGraphics.fillRect(
-            windowX,
-            baseY - buildingHeight + 15 + wy * 35,
-            14, 20
-          );
+          this.backgroundGraphics.fillRect(windowX, windowY, 14, 20);
         }
       }
     }
@@ -2698,11 +2546,8 @@ export class GameScene extends Phaser.Scene {
       this.playerSprite.setScale(spriteScale, spriteScale); // Normal facing right
     }
 
-    // Clear glow graphics (no longer drawing Santa glow)
+    // Clear glow graphics (used for speed lines during dash)
     this.glowGraphics.clear();
-
-    // Clear moon graphics (no longer drawing moon)
-    this.moonGraphics.clear();
 
     // Position vignette overlay centered on Santa
     this.updateVignettePosition(playerSpriteX, playerSpriteY);
@@ -2738,7 +2583,8 @@ export class GameScene extends Phaser.Scene {
 
     // Draw buildings (platforms that extend far below screen)
     this.platformGraphics.clear();
-    const buildingHeight = 3000; // Buildings extend very far below screen
+    // Dynamic building height - only draw what's visible (screen height + margin for camera movement)
+    const maxBuildingHeight = screenH + 500; // Only need to extend to bottom of screen + margin
 
     // Hide all hotel sign texts first, then show ones we need
     for (const text of this.hotelSignTexts) {
@@ -2781,8 +2627,8 @@ export class GameScene extends Phaser.Scene {
       const colors = this.buildingColorPalettes[colorIndex % this.buildingColorPalettes.length];
 
       if (buildingType === 'train') {
-        // Train car with Merry Christmas sign
-        this.drawTrain(px, py, pw, buildingHeight, trainTextIndex++, worldX);
+        // Train car with Merry Christmas sign (offset down so Santa walks on snow layer)
+        this.drawTrain(px, py + 14, pw, maxBuildingHeight, trainTextIndex++, worldX);
       } else if (buildingType === 'billboard') {
         // Billboard on thin support - assign sequential banners, remember assignment by platform x
         let bannerIndex = this.bannerAssignments.get(worldX);
@@ -2792,13 +2638,13 @@ export class GameScene extends Phaser.Scene {
           this.bannerAssignments.set(worldX, bannerIndex);
           this.bannerCounter = (this.bannerCounter + 1) % this.bannerImages.length;
         }
-        this.drawBillboard(px, py, pw, buildingHeight, colors, bannerIndex, billboardSpriteIndex++, worldX);
+        this.drawBillboard(px, py, pw, maxBuildingHeight, colors, bannerIndex, billboardSpriteIndex++, worldX);
       } else if (buildingType === 'billboard-top') {
         // Billboard top walkway - visual is already drawn by the billboard below, skip rendering
         // This platform only exists for collision detection
       } else if (buildingType === 'clocktower') {
         // Clock tower with spire
-        this.drawClockTower(px, py, pw, buildingHeight, colors, worldX);
+        this.drawClockTower(px, py, pw, maxBuildingHeight, colors, worldX);
       } else if (buildingType === 'hotel') {
         // Hotel with sign - assign sequential names, remember assignment by platform x
         let hotelIndex = this.hotelAssignments.get(worldX);
@@ -2808,10 +2654,10 @@ export class GameScene extends Phaser.Scene {
           this.hotelAssignments.set(worldX, hotelIndex);
           this.hotelNameCounter = (this.hotelNameCounter + 1) % this.hotelNames.length;
         }
-        this.drawHotel(px, py, pw, buildingHeight, colors, hotelIndex, hotelTextIndex++, worldX);
+        this.drawHotel(px, py, pw, maxBuildingHeight, colors, hotelIndex, hotelTextIndex++, worldX);
       } else {
         // Standard building
-        this.drawStandardBuilding(px, py, pw, buildingHeight, colors, worldX);
+        this.drawStandardBuilding(px, py, pw, maxBuildingHeight, colors, worldX);
       }
 
       // Draw tutorial signs on the first platform (tutorial roof at x=0)
@@ -3235,6 +3081,11 @@ export class GameScene extends Phaser.Scene {
       this.textures.remove('vignette');
     }
     this.textures.addCanvas('vignette', this.vignetteCanvas);
+
+    // Update sprite to use new texture (prevents glTexture null error on resize)
+    if (this.vignetteSprite) {
+      this.vignetteSprite.setTexture('vignette');
+    }
   }
 
   // Position the vignette overlay centered on Santa
@@ -3247,15 +3098,18 @@ export class GameScene extends Phaser.Scene {
     const w = this.scale.width;
     const h = this.scale.height;
 
-    // Destroy existing texture if dimensions changed
-    if (this.skyTexture) {
-      this.skyTexture.destroy();
-    }
+    // Keep reference to old texture for cleanup after new one is ready
+    const oldTexture = this.skyTexture;
 
     // Create new RenderTexture at screen size
     this.skyTexture = this.add.renderTexture(0, 0, w, h);
     this.skyTexture.setOrigin(0, 0);
     this.skyTexture.setDepth(-100); // Behind everything
+
+    // Now safe to destroy old texture
+    if (oldTexture) {
+      oldTexture.destroy();
+    }
 
     // Use a temporary graphics object to draw sky elements
     const g = this.make.graphics({ x: 0, y: 0 }, false);
@@ -3391,6 +3245,83 @@ export class GameScene extends Phaser.Scene {
         this.backgroundGraphics.fillStyle(lightColor, alpha);
         this.backgroundGraphics.fillRect(lx, ly, 2, 2);
       }
+    }
+  }
+
+  // Draw neon radio tower at given X position
+  private drawRadioTower(towerX: number, towerBaseY: number, towerHeight: number): void {
+    const towerTopY = towerBaseY - towerHeight;
+
+    // Main shaft (rect + inner neon)
+    this.backgroundGraphics.fillStyle(0x222436);
+    this.backgroundGraphics.fillRect(towerX - 7, towerTopY + 20, 14, towerHeight - 10);
+    this.backgroundGraphics.fillStyle(0xff6bb5, 0.85);
+    this.backgroundGraphics.fillRect(towerX - 3, towerTopY + 30, 6, towerHeight - 30);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
+    this.backgroundGraphics.fillRect(towerX - 2, towerTopY + 40, 4, towerHeight * 0.6);
+
+    // Wide deck (oval)
+    const deckY = towerTopY + towerHeight * 0.45;
+    const deckW = 64;
+    const deckH = 22;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.fillEllipse(towerX, deckY, deckW, deckH);
+    this.backgroundGraphics.fillStyle(0x1f2132);
+    this.backgroundGraphics.fillEllipse(towerX, deckY + 3, deckW - 10, deckH - 8);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.85);
+    this.backgroundGraphics.fillRect(towerX - 24, deckY - 2, 48, 4);
+
+    // Lower ring (oval)
+    const lowerRingY = deckY + 18;
+    this.backgroundGraphics.fillStyle(0x2a2c3d);
+    this.backgroundGraphics.fillEllipse(towerX, lowerRingY, 52, 16);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
+    this.backgroundGraphics.fillRect(towerX - 18, lowerRingY - 2, 36, 4);
+
+    // Upper small cap (oval dome)
+    const capY = deckY - 16;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.fillEllipse(towerX, capY, 38, 14);
+    this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
+    this.backgroundGraphics.fillRect(towerX - 12, capY - 1, 24, 3);
+
+    // Spire (stacked triangles) + top sphere
+    const spireBaseY = capY - 8;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.beginPath();
+    this.backgroundGraphics.moveTo(towerX - 6, spireBaseY);
+    this.backgroundGraphics.lineTo(towerX + 6, spireBaseY);
+    this.backgroundGraphics.lineTo(towerX + 3, spireBaseY - 16);
+    this.backgroundGraphics.lineTo(towerX - 3, spireBaseY - 16);
+    this.backgroundGraphics.closePath();
+    this.backgroundGraphics.fillPath();
+
+    const spireMidY = spireBaseY - 18;
+    this.backgroundGraphics.fillStyle(0x2b2d40);
+    this.backgroundGraphics.beginPath();
+    this.backgroundGraphics.moveTo(towerX - 5, spireMidY);
+    this.backgroundGraphics.lineTo(towerX + 5, spireMidY);
+    this.backgroundGraphics.lineTo(towerX + 2, spireMidY - 12);
+    this.backgroundGraphics.lineTo(towerX - 2, spireMidY - 12);
+    this.backgroundGraphics.closePath();
+    this.backgroundGraphics.fillPath();
+
+    // Spire glow nodes
+    this.backgroundGraphics.fillStyle(0xff7ab5, 0.75);
+    this.backgroundGraphics.fillCircle(towerX, spireBaseY - 6, 3);
+    this.backgroundGraphics.fillStyle(0xff7ab5, 0.6);
+    this.backgroundGraphics.fillCircle(towerX, spireMidY - 6, 2);
+
+    // Top sphere with beacon glow
+    const topSphereY = spireMidY - 12;
+    this.backgroundGraphics.fillStyle(0xff7ab5, 0.9);
+    this.backgroundGraphics.fillCircle(towerX, topSphereY, 4);
+    const beaconBlink = Math.sin(this.flickerTime * 3) > 0;
+    if (beaconBlink) {
+      this.backgroundGraphics.fillStyle(0xff9ccd, 0.35);
+      this.backgroundGraphics.fillCircle(towerX, topSphereY, 10);
+      this.backgroundGraphics.fillStyle(0xffb5dd, 0.2);
+      this.backgroundGraphics.fillCircle(towerX, topSphereY, 16);
     }
   }
 
@@ -3803,14 +3734,26 @@ export class GameScene extends Phaser.Scene {
     const mortarSize = 2;
     const brickSpan = brickWidth + mortarSize;
     const brickRowSpan = brickHeight + mortarSize;
+    const screenH = this.scale.height;
 
-    // Fill with mortar color first (extends to full height)
-    this.platformGraphics.fillStyle(colors.mortar);
-    this.platformGraphics.fillRect(px, py, pw, height);
+    // Fill with mortar color first (only visible portion)
+    const mortarTop = Math.max(py, -100);
+    const mortarBottom = Math.min(py + height, screenH + 100);
+    if (mortarBottom > mortarTop) {
+      this.platformGraphics.fillStyle(colors.mortar);
+      this.platformGraphics.fillRect(px, mortarTop, pw, mortarBottom - mortarTop);
+    }
+
+    // Calculate visible row range to avoid looping through off-screen rows
+    const startRow = Math.max(0, Math.floor((-100 - py) / brickRowSpan));
+    const endRow = Math.min(
+      Math.ceil(height / brickRowSpan),
+      Math.ceil((screenH + 100 - py) / brickRowSpan)
+    );
 
     // Draw brick pattern using world coordinates for consistent appearance
-    let row = 0;
-    for (let by = py; by < py + height; by += brickRowSpan) {
+    for (let row = startRow; row < endRow; row++) {
+      const by = py + row * brickRowSpan;
       // Offset every other row for brick pattern
       const rowOffset = (row % 2) * (brickWidth / 2 + mortarSize / 2);
 
@@ -3859,17 +3802,17 @@ export class GameScene extends Phaser.Scene {
         }
         this.platformGraphics.fillRect(drawX, by + brickHeight - 2, drawWidth, 2);
       }
-
-      row++;
     }
 
-    // Left edge shadow (building depth)
-    this.platformGraphics.fillStyle(colors.shadow);
-    this.platformGraphics.fillRect(px, py, 8, height);
+    // Left edge shadow (building depth) - only visible portion
+    if (mortarBottom > mortarTop) {
+      this.platformGraphics.fillStyle(colors.shadow);
+      this.platformGraphics.fillRect(px, mortarTop, 8, mortarBottom - mortarTop);
 
-    // Right edge highlight
-    this.platformGraphics.fillStyle(colors.highlight);
-    this.platformGraphics.fillRect(px + pw - 4, py, 4, height);
+      // Right edge highlight
+      this.platformGraphics.fillStyle(colors.highlight);
+      this.platformGraphics.fillRect(px + pw - 4, mortarTop, 4, mortarBottom - mortarTop);
+    }
   }
 
   // Draw pixel art style windows
@@ -3879,23 +3822,26 @@ export class GameScene extends Phaser.Scene {
     const windowSpacingX = 95;
     const windowSpacingY = 110;
     const windowMargin = 20;
+    const screenH = this.scale.height;
 
     const windowsPerRow = Math.floor((pw - windowMargin * 2) / windowSpacingX);
-    // No row limit - draw windows all the way down the building
-    const windowRows = Math.floor((height - 20) / windowSpacingY);
-
-    if (windowsPerRow <= 0 || windowRows <= 0) return;
+    if (windowsPerRow <= 0) return;
 
     const totalWindowsWidth = windowsPerRow * windowSpacingX - (windowSpacingX - windowWidth);
     const windowStartX = px + (pw - totalWindowsWidth) / 2;
 
-    for (let row = 0; row < windowRows; row++) {
+    // Calculate visible row range to avoid looping through off-screen rows
+    const firstWindowY = py + 15;
+    const startRow = Math.max(0, Math.floor((-100 - firstWindowY) / windowSpacingY));
+    const endRow = Math.min(
+      Math.floor((height - 20) / windowSpacingY),
+      Math.ceil((screenH + 100 - firstWindowY) / windowSpacingY)
+    );
+
+    for (let row = startRow; row < endRow; row++) {
       for (let col = 0; col < windowsPerRow; col++) {
         const wx = windowStartX + col * windowSpacingX;
-        const wy = py + 15 + row * windowSpacingY;
-
-        // Skip windows off screen (for performance)
-        if (wy > this.scale.height + 100 || wy + windowHeight < -100) continue;
+        const wy = firstWindowY + row * windowSpacingY;
 
         // Window frame (dark)
         this.platformGraphics.fillStyle(0x1a1a20);
@@ -4698,7 +4644,7 @@ export class GameScene extends Phaser.Scene {
 
   private drawTrain(px: number, py: number, pw: number, height: number, textIndex: number, worldX: number = 0): void {
     const trainHeight = 100; // Much taller train cars
-    const snowDepth = 20; // Snow thickness on roof
+    const snowDepth = 4; // Snow thickness on roof (matches drawOrganicSnow visual)
     const trainTop = py + snowDepth; // Train body starts below the snow
 
     // Bridge structure underneath - metal trestle style with pixel art shading
@@ -4712,42 +4658,47 @@ export class GameScene extends Phaser.Scene {
 
     // Diagonal trestle supports with pixel art shading
     const supportSpacing = 120;
-    for (let sx = px; sx < px + pw; sx += supportSpacing) {
+    const rightEdge = px + pw;
+    for (let sx = px; sx < rightEdge; sx += supportSpacing) {
       // Vertical pillars with shading
-      // Left pillar
-      this.platformGraphics.fillStyle(0x3a3a3a);
-      this.platformGraphics.fillRect(sx, trainTop + trainHeight, 15, height);
-      this.platformGraphics.fillStyle(0x5a5a5a); // Left highlight
-      this.platformGraphics.fillRect(sx, trainTop + trainHeight, 3, height);
-      this.platformGraphics.fillStyle(0x2a2a2a); // Right shadow
-      this.platformGraphics.fillRect(sx + 12, trainTop + trainHeight, 3, height);
-
-      // Right pillar
-      this.platformGraphics.fillStyle(0x3a3a3a);
-      this.platformGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 15, height);
-      this.platformGraphics.fillStyle(0x5a5a5a); // Left highlight
-      this.platformGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 3, height);
-      this.platformGraphics.fillStyle(0x2a2a2a); // Right shadow
-      this.platformGraphics.fillRect(sx + supportSpacing - 3, trainTop + trainHeight, 3, height);
-
-      // Cross braces with shading
-      const braceHeight = 200;
-      for (let by = trainTop + trainHeight + 20; by < trainTop + trainHeight + height - braceHeight; by += braceHeight + 40) {
+      // Left pillar (always draw if sx is in bounds)
+      if (sx + 15 <= rightEdge) {
         this.platformGraphics.fillStyle(0x3a3a3a);
-        this.platformGraphics.fillRect(sx + 5, by, supportSpacing - 10, 8);
-        this.platformGraphics.fillStyle(0x4a4a4a); // Top edge highlight
-        this.platformGraphics.fillRect(sx + 5, by, supportSpacing - 10, 2);
-        this.platformGraphics.fillStyle(0x3a3a3a);
-        this.platformGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 8);
-        this.platformGraphics.fillStyle(0x4a4a4a);
-        this.platformGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 2);
+        this.platformGraphics.fillRect(sx, trainTop + trainHeight, 15, height);
+        this.platformGraphics.fillStyle(0x5a5a5a); // Left highlight
+        this.platformGraphics.fillRect(sx, trainTop + trainHeight, 3, height);
+        this.platformGraphics.fillStyle(0x2a2a2a); // Right shadow
+        this.platformGraphics.fillRect(sx + 12, trainTop + trainHeight, 3, height);
       }
 
-      // Rivets on pillars
-      this.platformGraphics.fillStyle(0x666666);
-      for (let ry = trainTop + trainHeight + 30; ry < trainTop + trainHeight + height - 30; ry += 60) {
-        this.platformGraphics.fillRect(sx + 5, ry, 4, 4);
-        this.platformGraphics.fillRect(sx + supportSpacing - 9, ry, 4, 4);
+      // Right pillar (only if it fits within bounds)
+      if (sx + supportSpacing <= rightEdge) {
+        this.platformGraphics.fillStyle(0x3a3a3a);
+        this.platformGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 15, height);
+        this.platformGraphics.fillStyle(0x5a5a5a); // Left highlight
+        this.platformGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 3, height);
+        this.platformGraphics.fillStyle(0x2a2a2a); // Right shadow
+        this.platformGraphics.fillRect(sx + supportSpacing - 3, trainTop + trainHeight, 3, height);
+
+        // Cross braces with shading (only between pillar pairs)
+        const braceHeight = 200;
+        for (let by = trainTop + trainHeight + 20; by < trainTop + trainHeight + height - braceHeight; by += braceHeight + 40) {
+          this.platformGraphics.fillStyle(0x3a3a3a);
+          this.platformGraphics.fillRect(sx + 5, by, supportSpacing - 10, 8);
+          this.platformGraphics.fillStyle(0x4a4a4a); // Top edge highlight
+          this.platformGraphics.fillRect(sx + 5, by, supportSpacing - 10, 2);
+          this.platformGraphics.fillStyle(0x3a3a3a);
+          this.platformGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 8);
+          this.platformGraphics.fillStyle(0x4a4a4a);
+          this.platformGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 2);
+        }
+
+        // Rivets on pillars
+        this.platformGraphics.fillStyle(0x666666);
+        for (let ry = trainTop + trainHeight + 30; ry < trainTop + trainHeight + height - 30; ry += 60) {
+          this.platformGraphics.fillRect(sx + 5, ry, 4, 4);
+          this.platformGraphics.fillRect(sx + supportSpacing - 9, ry, 4, 4);
+        }
       }
     }
 

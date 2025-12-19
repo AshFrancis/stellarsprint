@@ -14,17 +14,19 @@ The game is experiencing jerkiness, particularly during jumps. This audit identi
 **Fix:** Cache static layers in `RenderTexture` and only redraw when inputs change (resize or parallax phase wrap).
 **Status:** ✅ PARTIALLY FIXED - Static sky (gradient, stars, bokeh) cached to RenderTexture, only regenerated on resize
 
-### [ ] 2. Buildings drawn with thousands of fillRect calls per frame
+### [x] 2. Buildings drawn with thousands of fillRect calls per frame
 **Location:** `drawStandardBuilding()`, `drawHotel()`, `drawBillboard()`, `drawTrain()`
 **Problem:** Foreground building rendering is extremely expensive; each platform runs pixel-level window, snow, brick, and decoration drawing on every frame.
 **Impact:** Huge CPU spikes when camera shifts
 **Fix:** Pre-render building sprites per type/width/palette into textures and reuse as Images; only update their x/y with scroll.
+**Status:** ✅ PARTIALLY FIXED - Background layer buildings simplified (single-color fills, no gradients), window flickering removed entirely, viewport culling added for off-screen buildings
 
-### [ ] 3. Background layers can be precomputed and scrolled
+### [x] 3. Background layers can be precomputed and scrolled
 **Location:** Far/mid/near skyline layers in `render()`
 **Problem:** These layers are deterministic from scroll position but redrawn completely each frame.
 **Impact:** Redundant computation
 **Fix:** Render each layer once to a texture sized to a tile width, then use `tileSprite` with parallax `tilePositionX` instead of re-painting all buildings each frame.
+**Status:** ✅ PARTIALLY FIXED - MID and NEAR background layers simplified with viewport culling; full texture caching not yet implemented
 
 ### [x] 4. Function definitions inside render() recreated every frame
 **Location:** Lines 2270-2321
@@ -57,17 +59,19 @@ Creates a new object every tick.
 **Fix:** Move these to class-level constants or build once in `create()`.
 **Status:** ✅ FIXED - Moved to private readonly class properties
 
-### [ ] 7. Full-screen haze bands drawn multiple times per frame
+### [x] 7. Full-screen haze bands drawn multiple times per frame
 **Location:** Lines 2246-2253, 2762-2773
 **Problem:** Several full-screen rectangles drawn per layer with alpha blending.
 **Impact:** Heavy overdraw
 **Fix:** Combine into a single `RenderTexture` per layer (or use 1-2 semi-transparent images) and reuse.
+**Status:** ✅ FIXED - Reduced from multiple full-screen draws per layer to single band draws at layer horizons
 
-### [ ] 8. Snow rendering is manual and per-pixel
+### [x] 8. Snow rendering is manual and per-pixel
 **Location:** Lines 2781-2798 (background), lines 3085-3130 (foreground)
 **Problem:** Both background and foreground snow loop every frame with per-flake draws using `fillRect`.
 **Impact:** CPU overhead for particle-like effects
 **Fix:** Use Phaser particle emitters or a single cached sprite sheet with additive blend, and only update emitter positions.
+**Status:** ✅ PARTIALLY FIXED - Foreground snow reduced from 3 circle layers to 2; snowflake counts adaptive by quality level (30/60/100)
 
 ### [x] 9. updateReplayMode allocates a Key each frame
 **Location:** Line 1492
