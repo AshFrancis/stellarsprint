@@ -7,11 +7,12 @@ The game is experiencing jerkiness, particularly during jumps. This audit identi
 
 ## CRITICAL - High Impact Issues
 
-### [ ] 1. Full redraw of background + buildings every frame
+### [x] 1. Full redraw of background + buildings every frame
 **Location:** `render()` method (lines 2155-3100+)
 **Problem:** `render()` clears `backgroundGraphics` and re-draws sky, stars, mountains, haze, tower, far/mid/near city layers, snow, and all building graphics on every update.
 **Impact:** Massive CPU usage every frame
 **Fix:** Cache static layers in `RenderTexture` and only redraw when inputs change (resize or parallax phase wrap).
+**Status:** ✅ PARTIALLY FIXED - Static sky (gradient, stars, bokeh) cached to RenderTexture, only regenerated on resize
 
 ### [ ] 2. Buildings drawn with thousands of fillRect calls per frame
 **Location:** `drawStandardBuilding()`, `drawHotel()`, `drawBillboard()`, `drawTrain()`
@@ -99,11 +100,12 @@ All cleared and redrawn every frame.
 **Impact:** O(buildings × rows × columns) per frame
 **Fix:** Pre-calculate window patterns, reduce window density on lower quality levels (partially done).
 
-### [ ] 12. Window flicker math is heavy
+### [x] 12. Window flicker math is heavy
 **Location:** Lines 2731-2742
 **Problem:** `Math.sin()` called for many windows per frame with color bit manipulation.
 **Impact:** CPU-intensive per-window calculations
 **Fix:** Precompute flicker phase per window and update at a lower cadence (e.g., every 4-6 frames).
+**Status:** ✅ FIXED - Removed window flickering entirely from all building layers (background and foreground)
 
 ### [ ] 13. Text visibility toggling loops
 **Location:** Lines 2873-2893
@@ -117,11 +119,12 @@ Loops through ALL text objects every frame.
 **Impact:** Unnecessary iteration
 **Fix:** Only process visible signs, use object pooling with dirty flags.
 
-### [ ] 14. No viewport culling for background layers
+### [x] 14. No viewport culling for background layers
 **Location:** Far/mid/near background building loops
 **Problem:** Background buildings drawn even when completely off-screen.
 **Impact:** Wasted draw calls
 **Fix:** Add bounds checking before drawing elements.
+**Status:** ✅ FIXED - Added viewport culling for mid and near background building layers
 
 ---
 

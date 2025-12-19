@@ -31,6 +31,10 @@ export class GameScene extends Phaser.Scene {
   private stellarLogoSprite!: Phaser.GameObjects.Image;
   private platformGraphics!: Phaser.GameObjects.Graphics;
   private backgroundGraphics!: Phaser.GameObjects.Graphics;
+
+  // Cached static sky texture (regenerated on resize only)
+  private skyTexture!: Phaser.GameObjects.RenderTexture;
+  private skyImage!: Phaser.GameObjects.Image;
   private glowGraphics!: Phaser.GameObjects.Graphics; // Glow effect around Santa
   private foregroundSnowGraphics!: Phaser.GameObjects.Graphics; // Screen-fixed foreground snow layer
   private vignetteSprite!: Phaser.GameObjects.Image; // Radial gradient vignette centered on Santa
@@ -277,7 +281,8 @@ export class GameScene extends Phaser.Scene {
     this.escKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
 
     // Create graphics objects (order matters for layering)
-    // Background -> Buildings -> Vignette -> Glow -> Player (player in front)
+    // Sky (cached) -> Background -> Buildings -> Vignette -> Glow -> Player (player in front)
+    this.createSkyTexture(); // Cached static sky texture (stars, gradient)
     this.backgroundGraphics = this.add.graphics();
     this.platformGraphics = this.add.graphics();
 
@@ -450,6 +455,9 @@ export class GameScene extends Phaser.Scene {
       this.vignetteCanvas.height = vignetteSize;
       this.createVignetteTexture();
     }
+
+    // Recreate cached sky texture for new size
+    this.createSkyTexture();
 
     // Redistribute snowflakes across new width
     for (const flake of this.snowflakes) {
@@ -2215,44 +2223,10 @@ export class GameScene extends Phaser.Scene {
     // Player appears at 1/3 screen width
     const playerScreenX = screenW / 3;
 
-    // Draw retro pixel art background with depth layers
+    // Clear dynamic background graphics (static sky is cached in skyTexture)
     this.backgroundGraphics.clear();
 
-    // Deep night sky with richer blue/purple gradient bands
-    const bandHeight = screenH / this.skyColors.length;
-    for (let i = 0; i < this.skyColors.length; i++) {
-      this.backgroundGraphics.fillStyle(this.skyColors[i]);
-      this.backgroundGraphics.fillRect(0, i * bandHeight, screenW, bandHeight + 1);
-    }
-
-    // Subtle upper-sky glow bands (aurora-ish haze)
-    for (const band of this.upperGlow) {
-      this.backgroundGraphics.fillStyle(band.color, band.alpha);
-      this.backgroundGraphics.fillRect(0, screenH * band.y, screenW, screenH * 0.12);
-    }
-
-    // Stars - small pixel dots
-    this.backgroundGraphics.fillStyle(0xffffff);
-    for (const star of this.starPositions) {
-      this.backgroundGraphics.fillRect(star.x * screenW, star.y * screenH, 2, 2);
-    }
-    // Dimmer stars
-    this.backgroundGraphics.fillStyle(0x888899);
-    for (const star of this.dimStars) {
-      this.backgroundGraphics.fillRect(star.x * screenW, star.y * screenH, 1, 1);
-    }
-
-    // Larger glow stars for depth
-    for (const star of this.glowStars) {
-      const sx = star.x * screenW;
-      const sy = star.y * screenH;
-      this.backgroundGraphics.fillStyle(0x8aa5ff, 0.15);
-      this.backgroundGraphics.fillCircle(sx, sy, star.r + 6);
-      this.backgroundGraphics.fillStyle(0xcfd8ff, 0.35);
-      this.backgroundGraphics.fillCircle(sx, sy, star.r);
-    }
-
-    // Neon city glow at horizon - stronger gradient for neon ambience
+    // Neon city glow at horizon - stronger gradient for neon ambience (camera-dependent)
     const horizonY = screenH * 0.45 + cameraOffsetY * 0.05;
     const glowHeight = 260;
     for (let i = 0; i < this.horizonGlowColors.length; i++) {
@@ -2272,13 +2246,7 @@ export class GameScene extends Phaser.Scene {
     this.backgroundGraphics.fillStyle(0x8bb0ff, 0.08);
     this.backgroundGraphics.fillRect(0, horizonY + 10, screenW, 180);
 
-    // Soft bokeh orbs around skyline
-    for (const orb of this.bokehOrbs) {
-      this.backgroundGraphics.fillStyle(orb.color, orb.a);
-      this.backgroundGraphics.fillCircle(screenW * orb.x, screenH * orb.y, orb.r);
-      this.backgroundGraphics.fillStyle(orb.color, orb.a * 0.6);
-      this.backgroundGraphics.fillCircle(screenW * orb.x, screenH * orb.y, orb.r + 10);
-    }
+    // NOTE: Bokeh orbs are now cached in skyTexture
 
     // Layer 1: Far distant mountains (smallest, darkest)
     const far2Parallax = scrollX * 0.008;
@@ -2450,9 +2418,17 @@ export class GameScene extends Phaser.Scene {
       const baseX = i * midSpacing;
       const offsetX = midParallaxX % midSpacing;
       const buildingX = baseX - offsetX;
+
+      // Skip buildings completely off-screen (viewport culling)
+      if (buildingX > screenW + 50) continue;
+
       const buildingIndex = Math.floor((midParallaxX + baseX) / midSpacing);
       const buildingHeight = 180 + ((buildingIndex * 41) % 250);
       const buildingWidth = 140 + ((buildingIndex * 31) % 100);
+
+      // Also skip if right edge is off left side
+      if (buildingX + buildingWidth < -50) continue;
+
       const baseY = screenH * 0.5 + cameraOffsetY * 0.1;
       const roofY = baseY - buildingHeight;
 
@@ -2510,28 +2486,16 @@ export class GameScene extends Phaser.Scene {
       this.backgroundGraphics.closePath();
       this.backgroundGraphics.fillPath();
 
-      // Window grid with varied neon colors and flickering
+      // Window grid with static neon colors (no flickering for perf - too distant to notice)
       const midMaxRows = Math.ceil((screenH - (baseY - buildingHeight)) / 40);
       for (let wy = 0; wy < midMaxRows; wy++) {
         for (let wx = 0; wx < buildingWidth / 35; wx++) {
           const windowX = buildingX + 15 + wx * 35;
           if (windowX + 12 > buildingX + buildingWidth - 10) continue;
           if ((buildingIndex + wx + wy) % 3 !== 0) {
-            // Pick neon color with flicker effect (1 in 4 windows flicker)
+            // Pick neon color (static, no flickering for background buildings)
             const colorIdx = (buildingIndex + wx * 3 + wy * 7) % bgNeonColors.length;
-            let color = bgNeonColors[colorIdx];
-            const flickerSeed = (buildingIndex * 17 + wx * 31 + wy * 47) % 100;
-            if (flickerSeed % 4 === 0) {
-              // Smooth flicker - brighter range for dim background windows
-              const phase = flickerSeed * 0.5;
-              const flicker = 0.4 + 0.6 * Math.sin(this.flickerTime * 0.4 + phase);
-              // Boost the color brightness when flickering up
-              const boost = 1.0 + flicker * 0.5;
-              const r = Math.min(255, Math.floor(((color >> 16) & 0xff) * boost));
-              const g = Math.min(255, Math.floor(((color >> 8) & 0xff) * boost));
-              const b = Math.min(255, Math.floor((color & 0xff) * boost));
-              color = (r << 16) | (g << 8) | b;
-            }
+            const color = bgNeonColors[colorIdx];
             // Window glow bloom
             this.backgroundGraphics.fillStyle(color, 0.18);
             this.backgroundGraphics.fillRect(
@@ -2572,9 +2536,17 @@ export class GameScene extends Phaser.Scene {
       const baseX = i * nearSpacing;
       const offsetX = nearParallaxX % nearSpacing;
       const buildingX = baseX - offsetX;
+
+      // Skip buildings completely off-screen (viewport culling)
+      if (buildingX > screenW + 50) continue;
+
       const buildingIndex = Math.floor((nearParallaxX + baseX) / nearSpacing);
       const buildingHeight = 200 + ((buildingIndex * 37) % 280);
       const buildingWidth = 120 + ((buildingIndex * 23) % 80);
+
+      // Also skip if right edge is off left side
+      if (buildingX + buildingWidth < -50) continue;
+
       const baseY = screenH * 0.55 + cameraOffsetY * 0.15;
       const nearRoofY = baseY - buildingHeight;
 
@@ -2632,7 +2604,7 @@ export class GameScene extends Phaser.Scene {
       this.backgroundGraphics.closePath();
       this.backgroundGraphics.fillPath();
 
-      // Window grid with varied neon colors and flickering
+      // Window grid with static neon colors (no flickering for perf - too distant to notice)
       const nearMaxRows = Math.ceil((screenH - (baseY - buildingHeight)) / 35);
       for (let wy = 0; wy < nearMaxRows; wy++) {
         for (let wx = 0; wx < (buildingWidth - 30) / 30; wx++) {
@@ -2640,21 +2612,9 @@ export class GameScene extends Phaser.Scene {
           if (windowX + 14 > buildingX + buildingWidth - 10) continue;
           const lit = (buildingIndex + wx + wy * 2) % 4 !== 0;
           if (lit) {
-            // Pick neon color with flicker effect (1 in 4 windows flicker)
+            // Pick neon color (static, no flickering for background buildings)
             const colorIdx = (buildingIndex + wx * 5 + wy * 11) % nearNeonColors.length;
-            let color = nearNeonColors[colorIdx];
-            const flickerSeed = (buildingIndex * 23 + wx * 41 + wy * 59) % 100;
-            if (flickerSeed % 4 === 0) {
-              // Smooth flicker - brighter range for dim background windows
-              const phase = flickerSeed * 0.5;
-              const flicker = 0.4 + 0.6 * Math.sin(this.flickerTime * 0.4 + phase);
-              // Boost the color brightness when flickering up
-              const boost = 1.0 + flicker * 0.5;
-              const r = Math.min(255, Math.floor(((color >> 16) & 0xff) * boost));
-              const g = Math.min(255, Math.floor(((color >> 8) & 0xff) * boost));
-              const b = Math.min(255, Math.floor((color & 0xff) * boost));
-              color = (r << 16) | (g << 8) | b;
-            }
+            const color = nearNeonColors[colorIdx];
             // Window glow bloom
             this.backgroundGraphics.fillStyle(color, 0.25);
             this.backgroundGraphics.fillRect(
@@ -3280,6 +3240,71 @@ export class GameScene extends Phaser.Scene {
   // Position the vignette overlay centered on Santa
   private updateVignettePosition(santaX: number, santaY: number): void {
     this.vignetteSprite.setPosition(santaX, santaY);
+  }
+
+  // Create/update the cached static sky texture (only regenerated on resize)
+  private createSkyTexture(): void {
+    const w = this.scale.width;
+    const h = this.scale.height;
+
+    // Destroy existing texture if dimensions changed
+    if (this.skyTexture) {
+      this.skyTexture.destroy();
+    }
+
+    // Create new RenderTexture at screen size
+    this.skyTexture = this.add.renderTexture(0, 0, w, h);
+    this.skyTexture.setOrigin(0, 0);
+    this.skyTexture.setDepth(-100); // Behind everything
+
+    // Use a temporary graphics object to draw sky elements
+    const g = this.make.graphics({ x: 0, y: 0 }, false);
+
+    // Deep night sky with gradient bands
+    const bandHeight = h / this.skyColors.length;
+    for (let i = 0; i < this.skyColors.length; i++) {
+      g.fillStyle(this.skyColors[i]);
+      g.fillRect(0, i * bandHeight, w, bandHeight + 1);
+    }
+
+    // Subtle upper-sky glow bands (aurora-ish haze)
+    for (const band of this.upperGlow) {
+      g.fillStyle(band.color, band.alpha);
+      g.fillRect(0, h * band.y, w, h * 0.12);
+    }
+
+    // Stars - small pixel dots
+    g.fillStyle(0xffffff);
+    for (const star of this.starPositions) {
+      g.fillRect(star.x * w, star.y * h, 2, 2);
+    }
+    // Dimmer stars
+    g.fillStyle(0x888899);
+    for (const star of this.dimStars) {
+      g.fillRect(star.x * w, star.y * h, 1, 1);
+    }
+
+    // Larger glow stars for depth
+    for (const star of this.glowStars) {
+      const sx = star.x * w;
+      const sy = star.y * h;
+      g.fillStyle(0x8aa5ff, 0.15);
+      g.fillCircle(sx, sy, star.r + 6);
+      g.fillStyle(0xcfd8ff, 0.35);
+      g.fillCircle(sx, sy, star.r);
+    }
+
+    // Soft bokeh orbs around skyline
+    for (const orb of this.bokehOrbs) {
+      g.fillStyle(orb.color, orb.a);
+      g.fillCircle(w * orb.x, h * orb.y, orb.r);
+      g.fillStyle(orb.color, orb.a * 0.6);
+      g.fillCircle(w * orb.x, h * orb.y, orb.r + 10);
+    }
+
+    // Draw the graphics to the render texture
+    this.skyTexture.draw(g);
+    g.destroy();
   }
 
   // Seeded random for deterministic pseudo-random values
@@ -4069,20 +4094,8 @@ export class GameScene extends Phaser.Scene {
           const colorIndex = Math.abs(Math.floor(worldX * 0.3 + col * 13 + row * 7)) % this.neonWindowColors.length;
           const neonColor = this.neonWindowColors[colorIndex];
 
-          // Gentle smooth flicker on 1 in 4 windows
-          const flickerSeed = Math.abs(Math.floor(worldX * 0.5 + col * 29 + row * 53)) % 100;
-          const shouldFlicker = flickerSeed % 4 === 0;
-          const flicker = shouldFlicker ? 0.65 + 0.35 * Math.sin(this.flickerTime * 0.3 + flickerSeed * 0.5) : 1.0;
-          const applyFlicker = (color: number) => {
-            if (!shouldFlicker) return color;
-            const r = Math.floor(((color >> 16) & 0xff) * flicker);
-            const g = Math.floor(((color >> 8) & 0xff) * flicker);
-            const b = Math.floor((color & 0xff) * flicker);
-            return (r << 16) | (g << 8) | b;
-          };
-
           // Outer glow (bleeding light effect)
-          this.platformGraphics.fillStyle(applyFlicker(neonColor.outer));
+          this.platformGraphics.fillStyle(neonColor.outer);
           this.platformGraphics.fillRect(wx - 5, wy - 5, windowWidth + 10, windowHeight + 10);
 
           // Window frame
@@ -4096,15 +4109,15 @@ export class GameScene extends Phaser.Scene {
             const progress = band / (gradientBands - 1);
             // Interpolate colors from highlight (top) to inner (bottom)
             const color = this.lerpColor(neonColor.highlight, neonColor.inner, progress);
-            this.platformGraphics.fillStyle(applyFlicker(color));
+            this.platformGraphics.fillStyle(color);
             this.platformGraphics.fillRect(wx, wy + band * bandHeight, windowWidth, bandHeight + 1);
           }
 
           // Bright hot spot in upper portion
-          this.platformGraphics.fillStyle(applyFlicker(neonColor.highlight));
+          this.platformGraphics.fillStyle(neonColor.highlight);
           this.platformGraphics.fillRect(wx + 4, wy + 4, windowWidth - 8, windowHeight / 4);
 
-          // Extra bright highlight (white stays white, less affected by flicker)
+          // Extra bright highlight
           this.platformGraphics.fillStyle(0xffffff, 0.15);
           this.platformGraphics.fillRect(wx + 6, wy + 6, windowWidth / 3, windowHeight / 5);
 
