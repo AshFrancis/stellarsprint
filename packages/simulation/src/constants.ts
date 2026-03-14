@@ -22,10 +22,10 @@ export const PLAYER_HEIGHT_SLIDING = toFixed(45);
 export const PLAYER_START_X = toFixed(100);
 export const PLAYER_START_Y = toFixed(400);
 export const BASE_SPEED = fixedFromDecimal(6);           // base horizontal speed
-// Speed increment: to go from 1x to 2x (so 6 to 12) over ~39 seconds at 120 ticks/sec
-// That's ~4680 ticks, increment = 1.0 / 4680 = 0.000214 per tick
-// In fixed point: Math.round(0.000214 * 65536) = 14
-export const SPEED_INCREMENT = 14;                       // acceleration per tick (fixed-point)
+// Speed increment: to go from 1x to 2x (so 6 to 12) over ~80 seconds at 120 ticks/sec
+// That's ~9600 ticks, increment = 1.0 / 9600 = 0.000104 per tick
+// In fixed point: Math.round(0.000104 * 65536) = 7
+export const SPEED_INCREMENT = 7;                        // acceleration per tick (fixed-point)
 export const MAX_SPEED = fixedFromDecimal(60);           // max speed (not used for multiplier cap)
 export const JUMP_VELOCITY = fixedFromDecimal(-18);      // jump velocity
 export const GRAVITY = fixedFromDecimal(0.45);           // gravity per tick

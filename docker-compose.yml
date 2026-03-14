@@ -1,0 +1,17 @@
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      - NODE_ENV=production
+      - PORT=8080
+      - ENABLE_CHAIN_SUBMISSION=false
+      - PRIZE_POOL=10000 XLM
+      - COMPETITION_END=2025-12-20T20:36:29Z
+    volumes:
+      - app-data:/data
+
+volumes:
+  app-data:

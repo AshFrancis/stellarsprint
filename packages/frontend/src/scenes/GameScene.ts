@@ -11,15 +11,27 @@ import { startRun, submitRun, getPlayerStats, keepAlive, type ReplayData } from 
 import { getConnectedPubkey, onWalletConnectionChange, isWalletConnected } from '../wallet';
 import { getDiscordName } from '../main';
 
+// Generate a persistent guest pubkey for players without a wallet
+// Must be 56 chars starting with 'G' to pass backend validation
+function getGuestPubkey(): string {
+  const key = 'santa-runner-guest-pubkey';
+  let pubkey = localStorage.getItem(key);
+  if (pubkey && pubkey.length === 56 && pubkey.startsWith('G')) return pubkey;
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  pubkey = 'G';
+  for (let i = 1; i < 56; i++) {
+    pubkey += chars[Math.floor(Math.random() * chars.length)];
+  }
+  localStorage.setItem(key, pubkey);
+  return pubkey;
+}
+
 export class GameScene extends Phaser.Scene {
   private simulation!: GameSimulation;
-  private inputs: Input[] = [];
+  private inputs: number[] = [];
   private runId: string = '';
   private seedHex: string = '';
 
-  // Pre-allocated input pool to avoid GC spikes (pool size = max expected run length in ticks)
-  private inputPool: Input[] = [];
-  private inputPoolIndex: number = 0;
 
   // Input state
   private cursors!: Phaser.Types.Input.Keyboard.CursorKeys;
@@ -35,21 +47,28 @@ export class GameScene extends Phaser.Scene {
   private stellarLogoSprite!: Phaser.GameObjects.Image;
   private platformGraphics!: Phaser.GameObjects.Graphics;
   private backgroundGraphics!: Phaser.GameObjects.Graphics;
+  private midHazeGraphics!: Phaser.GameObjects.Graphics;  // Haze between mid and near building layers
+  private nearHazeGraphics!: Phaser.GameObjects.Graphics;  // Haze between near buildings and foreground
+  private trestleGraphics!: Phaser.GameObjects.Graphics;   // Train trestle supports (behind buildings)
 
   // Cached static sky texture (regenerated on resize only)
   private skyTexture!: Phaser.GameObjects.RenderTexture;
   private glowGraphics!: Phaser.GameObjects.Graphics; // Glow effect around Santa
   private foregroundSnowGraphics!: Phaser.GameObjects.Graphics; // Screen-fixed foreground snow layer
+  private foregroundSnowEmitter: Phaser.GameObjects.Particles.ParticleEmitter | null = null;
   private vignetteSprite!: Phaser.GameObjects.Image; // Radial gradient vignette centered on Santa
   private moonGraphics!: Phaser.GameObjects.Graphics; // Moon layer above vignette
   private vignetteCanvas!: HTMLCanvasElement; // Canvas for generating gradient texture
   private snowflakes: { x: number; y: number; speed: number; size: number }[] = [];
+  private backgroundSnowEmitter: Phaser.GameObjects.Particles.ParticleEmitter | null = null;
   private foregroundSnow: { x: number; y: number; speed: number; size: number; blur: number }[] = []; // Large blurry snow close to camera
   private goldenTrail: { x: number; y: number; vx: number; vy: number; life: number; size: number }[] = []; // Golden particle trail behind Santa
   private flickerTime: number = 0; // Time for window flickering animation
   private doubleJumpEffectTicks: number = 0; // Timer for double jump visual effect
   private lastJumpsRemaining: number = 2; // Track previous jumps to detect double jump
   private hotelSignTexts: Phaser.GameObjects.Text[] = [];
+  private hotelSignTextCache: string[] = [];
+  private hotelSignStyleCache: string[] = [];
 
   // Jazzy score display
   private scoreText!: Phaser.GameObjects.Text;
@@ -62,6 +81,15 @@ export class GameScene extends Phaser.Scene {
   private newPBTimer: number = 0; // Timer for "NEW PB!" celebration
   private newPBPlayedThisRun: boolean = false; // Only play PB effect once per run
   private displayedScore: number = 0; // For smooth score counting animation
+  private lastScoreText: string = '0'; // Avoid repeated text updates
+  private scoreEffectsActive: boolean = false;
+  private lastScoreValue: number = -1;
+  private scoreEl: HTMLElement | null = null;
+  private debugEl: HTMLElement | null = null;
+  private debugUpdateTimer: number = 0;
+  private pbEl: HTMLElement | null = null;
+  private lastPBAllTime: number = -1;
+  private lastPBEpoch: number = -1;
 
   // 8-bit sound effects (Web Audio API)
   private audioContext: AudioContext | null = null;
@@ -131,6 +159,8 @@ export class GameScene extends Phaser.Scene {
     { color: 0x77a2ff, alpha: 0.06 },
     { color: 0xff66bb, alpha: 0.05 },
   ];
+  private readonly bgNeonColors = [0x3a1830, 0x182838, 0x301838, 0x183030, 0x382818, 0x381820];
+  private readonly nearNeonColors = [0x5a2850, 0x284058, 0x482858, 0x285048, 0x584028, 0x582830];
   private readonly buildingColorPalettes = [
     { roof: 0x2a3555, body: 0x1a2540, shadow: 0x101828, highlight: 0x3a4a70, brick: 0x1e2d4a, mortar: 0x0a1220, edge: 0x151d30 },
     { roof: 0x3a2855, body: 0x281a40, shadow: 0x180f28, highlight: 0x4a3570, brick: 0x2d1e4a, mortar: 0x120a20, edge: 0x1d1530 },
@@ -194,6 +224,43 @@ export class GameScene extends Phaser.Scene {
   private bannerCounter: number = 0; // Cycles through banners sequentially
   private bannerAssignments: Map<number, number> = new Map(); // Maps platform x to banner index
   private billboardSprites: Phaser.GameObjects.Image[] = []; // Pooled billboard sprites
+  private buildingSprites: Map<number, Phaser.GameObjects.Image> = new Map(); // Cached building sprites by worldX
+  private billboardFrameSprites: Map<number, Phaser.GameObjects.Image> = new Map();
+  private billboardStructureSprites: Map<number, Phaser.GameObjects.Image> = new Map();
+  private billboardStructureTextureKeys: Set<string> = new Set();
+  private readonly billboardFrameTextureKey = 'billboard-frame';
+  private trainSprites: Map<number, Phaser.GameObjects.Image> = new Map();
+  private readonly trainTextureKey = 'train-frame';
+
+  // Cached mountain layers (render textures + tiles)
+  private far2MountainSprite: Phaser.GameObjects.TileSprite | null = null;
+  private farMountainSprite: Phaser.GameObjects.TileSprite | null = null;
+  private midMountainSprite: Phaser.GameObjects.TileSprite | null = null;
+  private nearMountainSprite: Phaser.GameObjects.TileSprite | null = null;
+  private readonly far2Wrap: number = 1200;
+  private readonly farWrap: number = 1000;
+  private readonly midWrap: number = 900;
+  private readonly nearWrap: number = 800;
+  private readonly far2Peaks = [
+    { x: 0.15, h: 0.5 }, { x: 0.35, h: 0.7 }, { x: 0.55, h: 0.55 }, { x: 0.8, h: 0.65 },
+  ];
+  private readonly farPeaks = [
+    { x: 0.1, h: 0.6 }, { x: 0.3, h: 0.85 }, { x: 0.5, h: 0.65 }, { x: 0.7, h: 0.75 }, { x: 0.9, h: 0.5 },
+  ];
+  private readonly midPeaks = [
+    { x: 0.2, h: 0.75 }, { x: 0.45, h: 0.95 }, { x: 0.65, h: 0.7 }, { x: 0.85, h: 0.8 },
+  ];
+  private readonly nearPeaks = [
+    { x: 0.15, h: 0.7 }, { x: 0.4, h: 1.0 }, { x: 0.6, h: 0.8 }, { x: 0.8, h: 0.85 },
+  ];
+
+  // Cached background building layers (render textures + tiles)
+  private midBuildingsSprite: Phaser.GameObjects.TileSprite | null = null;
+  private nearBuildingsSprite: Phaser.GameObjects.TileSprite | null = null;
+  private readonly midSpacing: number = 300;
+  private readonly nearSpacing: number = 250;
+  private midSpacingCurrent: number = 300;
+  private nearSpacingCurrent: number = 250;
 
   // Game state
   private isRunning: boolean = false;
@@ -217,6 +284,7 @@ export class GameScene extends Phaser.Scene {
   private replayPlayerName: string = '';
   private replayScore: number = 0;
   private replayText: Phaser.GameObjects.Text | null = null;
+  private lastReplayScoreDisplayed: number = -1;
 
   // Santa speech bubble for messages
   private speechBubble: Phaser.GameObjects.Container | null = null;
@@ -230,11 +298,17 @@ export class GameScene extends Phaser.Scene {
 
   // Tutorial sign texts pool (reusable like hotel signs)
   private tutorialSignTexts: Phaser.GameObjects.Text[] = [];
+  private tutorialSignTextCache: string[] = [];
+  private tutorialSignStyleCache: string[] = [];
 
   // Camera smoothing
   private cameraY: number = 0;
   private cameraTargetY: number = 0;
   private frozenCameraY: number = 0;
+  private deathEndTimer: Phaser.Time.TimerEvent | null = null;
+  private lastRenderScrollX: number = 0;
+  private lastRenderCameraY: number = 0;
+  private lastRenderTick: number = 0;
 
   // Accumulator for fixed timestep
   private accumulator: number = 0;
@@ -283,18 +357,23 @@ export class GameScene extends Phaser.Scene {
     this.sKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.S);
     this.escKey = this.input.keyboard!.addKey(Phaser.Input.Keyboard.KeyCodes.ESC);
 
-    // Pre-allocate input pool to avoid GC spikes during gameplay (10000 ticks = ~83 seconds at 120Hz)
-    this.inputPool = [];
-    for (let i = 0; i < 10000; i++) {
-      this.inputPool.push({ left: false, right: false, jump: false, slide: false });
-    }
-    this.inputPoolIndex = 0;
-
     // Create graphics objects (order matters for layering)
     // Sky (cached) -> Background -> Buildings -> Vignette -> Glow -> Player (player in front)
     this.createSkyTexture(); // Cached static sky texture (stars, gradient)
+    this.createMountainTextures(); // Cached mountain layers
+    this.createBackgroundBuildingsTextures(); // Cached background buildings
+    this.createBillboardFrameTexture();
+    this.createTrainTexture();
     this.backgroundGraphics = this.add.graphics();
+    this.backgroundGraphics.setDepth(-30); // Behind mid (-20) and near (-10) building tile sprites
+    this.midHazeGraphics = this.add.graphics();
+    this.midHazeGraphics.setDepth(-15); // Between mid (-20) and near (-10) building tile sprites
+    this.nearHazeGraphics = this.add.graphics();
+    this.nearHazeGraphics.setDepth(-5); // Between near (-10) building tiles and foreground
+    this.trestleGraphics = this.add.graphics();
+    this.trestleGraphics.setDepth(5); // Behind foreground buildings (10) but in front of backgrounds
     this.platformGraphics = this.add.graphics();
+    this.platformGraphics.setDepth(10);
 
     // Create canvas for radial gradient vignette
     this.vignetteCanvas = document.createElement('canvas');
@@ -319,6 +398,22 @@ export class GameScene extends Phaser.Scene {
     // Foreground snow layer - highest depth, screen-fixed coordinates
     this.foregroundSnowGraphics = this.add.graphics();
     this.foregroundSnowGraphics.setDepth(150); // Above everything including player
+    if (!this.textures.exists('snow-pixel')) {
+      this.textures.generate('snow-pixel', { data: ['1'], pixelWidth: 1, pixelHeight: 1 });
+    }
+    this.foregroundSnowEmitter = this.add.particles(0, 0, 'snow-pixel', {
+      x: { min: 0, max: this.scale.width },
+      y: { min: -this.scale.height, max: this.scale.height },
+      lifespan: { min: 2000, max: 4000 },
+      speedY: { min: 120, max: 260 },
+      speedX: { min: -40, max: 40 },
+      scale: { min: 1.0, max: 2.2 },
+      alpha: { min: 0.2, max: 0.6 },
+      quantity: 1,
+      frequency: 90,
+    });
+    this.foregroundSnowEmitter.setDepth(150);
+    this.foregroundSnowEmitter.setScrollFactor(0);
 
     // Jazzy score display - Phaser text above everything
     this.scoreGraphics = this.add.graphics();
@@ -400,6 +495,23 @@ export class GameScene extends Phaser.Scene {
       });
     }
 
+    if (!this.textures.exists('snow-pixel')) {
+      this.textures.generate('snow-pixel', { data: ['1'], pixelWidth: 1, pixelHeight: 1 });
+    }
+    this.backgroundSnowEmitter = this.add.particles(0, 0, 'snow-pixel', {
+      x: { min: 0, max: this.scale.width },
+      y: { min: -this.scale.height, max: this.scale.height },
+      lifespan: { min: 2000, max: 5000 },
+      speedY: { min: 30, max: 90 },
+      speedX: { min: -20, max: 20 },
+      scale: { min: 0.8, max: 1.6 },
+      alpha: { min: 0.4, max: 0.9 },
+      quantity: 1,
+      frequency: 50,
+    });
+    this.backgroundSnowEmitter.setDepth(2);
+    this.backgroundSnowEmitter.setScrollFactor(0);
+
     // Initialize foreground blurry snow (fewer, larger, faster)
     this.foregroundSnow = [];
     for (let i = 0; i < 8; i++) {
@@ -417,6 +529,11 @@ export class GameScene extends Phaser.Scene {
 
     // Detect initial quality level based on device
     this.detectQualityLevel();
+
+    // Cache DOM elements for faster updates
+    this.scoreEl = document.getElementById('score');
+    this.debugEl = document.getElementById('debug-panel');
+    this.pbEl = document.getElementById('pb-display');
 
     // Start in idle state on tutorial roof
     this.enterIdleState();
@@ -468,8 +585,23 @@ export class GameScene extends Phaser.Scene {
 
     // Recreate cached sky texture for new size
     this.createSkyTexture();
+    this.createMountainTextures();
+    this.createBackgroundBuildingsTextures();
+    this.createBillboardFrameTexture();
+    this.createTrainTexture();
+    for (const sprite of this.billboardStructureSprites.values()) {
+      sprite.destroy();
+    }
+    this.billboardStructureSprites.clear();
+    for (const key of this.billboardStructureTextureKeys) {
+      if (this.textures.exists(key)) {
+        this.textures.remove(key);
+      }
+    }
+    this.billboardStructureTextureKeys.clear();
 
     // Redistribute snowflakes across new width
+    this.backgroundGraphics.fillStyle(0xffffff);
     for (const flake of this.snowflakes) {
       if (flake.x > width) {
         flake.x = Math.random() * width;
@@ -480,14 +612,18 @@ export class GameScene extends Phaser.Scene {
         flake.x = Math.random() * width;
       }
     }
+    if (this.backgroundSnowEmitter) {
+      (this.backgroundSnowEmitter as any).setX({ min: 0, max: width });
+      (this.backgroundSnowEmitter as any).setY({ min: -height, max: height });
+    }
+    if (this.foregroundSnowEmitter) {
+      (this.foregroundSnowEmitter as any).setX({ min: 0, max: width });
+      (this.foregroundSnowEmitter as any).setY({ min: -height, max: height });
+    }
   }
 
   private async fetchPlayerStats(): Promise<void> {
-    const pubkey = getConnectedPubkey();
-    if (!pubkey) {
-      this.updatePBDisplay();
-      return;
-    }
+    const pubkey = getConnectedPubkey() || getGuestPubkey();
 
     try {
       const stats = await getPlayerStats(pubkey);
@@ -503,13 +639,18 @@ export class GameScene extends Phaser.Scene {
   }
 
   private updatePBDisplay(): void {
-    const pbEl = document.getElementById('pb-display');
-    if (!pbEl) return;
+    if (this.personalBestAllTime === this.lastPBAllTime && this.personalBestThisEpoch === this.lastPBEpoch) {
+      return;
+    }
+    this.lastPBAllTime = this.personalBestAllTime;
+    this.lastPBEpoch = this.personalBestThisEpoch;
 
-    if (this.personalBestAllTime > 0 || this.personalBestThisEpoch > 0) {
-      pbEl.innerHTML = `<span class="pb-label">PB:</span> <span class="pb-value">${this.personalBestAllTime.toLocaleString()}</span> <span class="pb-label">Epoch:</span> <span class="pb-value">${this.personalBestThisEpoch.toLocaleString()}</span>`;
-    } else {
-      pbEl.innerHTML = '';
+    if (this.pbEl) {
+      if (this.personalBestAllTime > 0 || this.personalBestThisEpoch > 0) {
+        this.pbEl.innerHTML = `<span class="pb-label">PB:</span> <span class="pb-value">${this.personalBestAllTime.toLocaleString()}</span> <span class="pb-label">Epoch:</span> <span class="pb-value">${this.personalBestThisEpoch.toLocaleString()}</span>`;
+      } else {
+        this.pbEl.innerHTML = '';
+      }
     }
 
     // Also update Phaser PB text
@@ -576,10 +717,13 @@ export class GameScene extends Phaser.Scene {
     // Get colors based on score
     const colors = this.getScoreColor(score);
 
-    // Update score text
+    // Update score text only when it changes
     const displayScore = this.displayedScore.toLocaleString();
-    this.scoreText.setText(displayScore);
-    this.scoreGlow.setText(displayScore);
+    if (displayScore !== this.lastScoreText) {
+      this.lastScoreText = displayScore;
+      this.scoreText.setText(displayScore);
+      this.scoreGlow.setText(displayScore);
+    }
 
     // Apply colors
     this.scoreText.setColor(colors.main);
@@ -599,13 +743,17 @@ export class GameScene extends Phaser.Scene {
       this.scoreGlow.setAlpha(0.4);
     }
 
-    // Clear score graphics for effects
-    this.scoreGraphics.clear();
+    const effectsActive = this.newPBTimer > 0;
+    if (effectsActive || this.scoreEffectsActive) {
+      this.scoreGraphics.clear();
+    }
+    this.scoreEffectsActive = effectsActive;
 
     // NEW PB celebration effect
     if (this.newPBTimer > 0) {
       // Rainbow cycling for PB celebration
-      const hue = (Date.now() / 10) % 360;
+      const now = Date.now();
+      const hue = (now / 10) % 360;
       const rainbowColor = Phaser.Display.Color.HSLToColor(hue / 360, 1, 0.5).color;
       this.scoreText.setColor(Phaser.Display.Color.IntegerToColor(rainbowColor).rgba);
 
@@ -613,11 +761,11 @@ export class GameScene extends Phaser.Scene {
       const scoreX = this.scoreText.x - this.scoreText.width / 2;
       const scoreY = this.scoreText.y + 16;
       for (let i = 0; i < 8; i++) {
-        const angle = (Date.now() / 500 + i * Math.PI / 4) % (Math.PI * 2);
-        const radius = 40 + Math.sin(Date.now() / 100 + i) * 10;
+        const angle = (now / 500 + i * Math.PI / 4) % (Math.PI * 2);
+        const radius = 40 + Math.sin(now / 100 + i) * 10;
         const sx = scoreX + Math.cos(angle) * radius;
         const sy = scoreY + Math.sin(angle) * radius * 0.5;
-        const sparkleSize = 3 + Math.sin(Date.now() / 50 + i * 2) * 2;
+        const sparkleSize = 3 + Math.sin(now / 50 + i * 2) * 2;
 
         this.scoreGraphics.fillStyle(0xffff00, 0.8);
         this.scoreGraphics.fillCircle(sx, sy, sparkleSize);
@@ -629,7 +777,7 @@ export class GameScene extends Phaser.Scene {
       if (this.newPBTimer > 60) {
         this.pbText.setText('NEW PB!');
         this.pbText.setColor('#ffff00');
-        const pbScale = 1 + Math.sin(Date.now() / 50) * 0.1;
+        const pbScale = 1 + Math.sin(now / 50) * 0.1;
         this.pbText.setScale(pbScale);
       } else {
         // Fade back to normal PB display
@@ -644,15 +792,18 @@ export class GameScene extends Phaser.Scene {
     }
 
     // Also update the HTML score display for consistency
-    const scoreEl = document.getElementById('score');
-    if (scoreEl) {
-      scoreEl.textContent = `Score: ${score}`;
+    if (score !== this.lastScoreValue) {
+      this.lastScoreValue = score;
+      if (this.scoreEl) {
+        this.scoreEl.textContent = `Score: ${score}`;
+      }
     }
   }
 
   // Reset score display state (call when starting new run)
   private resetScoreDisplay(): void {
     this.displayedScore = 0;
+    this.lastScoreText = '0';
     this.lastScoreThreshold = 0;
     this.scorePopScale = 1;
     this.scorePulseTimer = 0;
@@ -671,6 +822,10 @@ export class GameScene extends Phaser.Scene {
     if (this.scoreGraphics) {
       this.scoreGraphics.clear();
     }
+    this.scoreEffectsActive = false;
+    this.lastScoreValue = -1;
+    this.lastPBAllTime = -1;
+    this.lastPBEpoch = -1;
   }
 
   // Initialize audio context (must be called after user interaction)
@@ -1115,6 +1270,9 @@ export class GameScene extends Phaser.Scene {
   }
 
   private setQualityLevel(level: 'low' | 'medium' | 'high'): void {
+    if (this.qualityLevel === level) {
+      return;
+    }
     this.qualityLevel = level;
 
     // Adjust snowflake count based on quality
@@ -1141,6 +1299,84 @@ export class GameScene extends Phaser.Scene {
         speed: 0.5 + Math.random() * 1.5,
         size: 1 + Math.random() * 3,
       });
+    }
+
+    // Adjust foreground snow count based on quality
+    const targetForeground = level === 'low' ? 4 : level === 'medium' ? 6 : 8;
+    while (this.foregroundSnow.length > targetForeground) {
+      this.foregroundSnow.pop();
+    }
+    while (this.foregroundSnow.length < targetForeground) {
+      this.foregroundSnow.push({
+        x: Math.random() * this.scale.width,
+        y: Math.random() * this.scale.height,
+        speed: 3 + Math.random() * 4,
+        size: 15 + Math.random() * 25,
+        blur: 0.3 + Math.random() * 0.4,
+      });
+    }
+
+    // Adjust cached background building spacing based on quality
+    this.midSpacingCurrent = level === 'low' ? 380 : level === 'medium' ? 330 : this.midSpacing;
+    this.nearSpacingCurrent = level === 'low' ? 320 : level === 'medium' ? 280 : this.nearSpacing;
+
+    // Regenerate cached mountains with new quality settings
+    if (this.sys && this.sys.game) {
+      this.createMountainTextures();
+      this.createBackgroundBuildingsTextures();
+      for (const sprite of this.buildingSprites.values()) {
+        sprite.destroy();
+      }
+      this.buildingSprites.clear();
+    }
+
+    if (this.sys && this.sys.game) {
+      this.createBillboardFrameTexture();
+      this.createTrainTexture();
+      for (const sprite of this.billboardFrameSprites.values()) {
+        sprite.destroy();
+      }
+      this.billboardFrameSprites.clear();
+      for (const sprite of this.billboardStructureSprites.values()) {
+        sprite.destroy();
+      }
+      this.billboardStructureSprites.clear();
+      for (const key of this.billboardStructureTextureKeys) {
+        if (this.textures.exists(key)) {
+          this.textures.remove(key);
+        }
+      }
+      this.billboardStructureTextureKeys.clear();
+      for (const sprite of this.trainSprites.values()) {
+        sprite.destroy();
+      }
+      this.trainSprites.clear();
+    }
+
+    if (this.foregroundSnowEmitter) {
+      if (level === 'low') {
+        this.foregroundSnowEmitter.setFrequency(160);
+        (this.foregroundSnowEmitter as any).setScale({ min: 0.8, max: 1.6 });
+      } else if (level === 'medium') {
+        this.foregroundSnowEmitter.setFrequency(120);
+        (this.foregroundSnowEmitter as any).setScale({ min: 0.9, max: 1.9 });
+      } else {
+        this.foregroundSnowEmitter.setFrequency(90);
+        (this.foregroundSnowEmitter as any).setScale({ min: 1.0, max: 2.2 });
+      }
+    }
+
+    if (this.backgroundSnowEmitter) {
+      if (level === 'low') {
+        this.backgroundSnowEmitter.setFrequency(90);
+        (this.backgroundSnowEmitter as any).setScale({ min: 0.6, max: 1.0 });
+      } else if (level === 'medium') {
+        this.backgroundSnowEmitter.setFrequency(70);
+        (this.backgroundSnowEmitter as any).setScale({ min: 0.7, max: 1.3 });
+      } else {
+        this.backgroundSnowEmitter.setFrequency(50);
+        (this.backgroundSnowEmitter as any).setScale({ min: 0.8, max: 1.6 });
+      }
     }
   }
 
@@ -1173,6 +1409,7 @@ export class GameScene extends Phaser.Scene {
     this.isDying = false;
     this.isStarting = false;
     this.hasLeftTutorialRoof = false;
+    if (this.deathEndTimer) { this.deathEndTimer.destroy(); this.deathEndTimer = null; }
 
     // Reset score display
     this.resetScoreDisplay();
@@ -1206,7 +1443,6 @@ export class GameScene extends Phaser.Scene {
     });
 
     this.inputs = [];
-    this.inputPoolIndex = 0;
     this.accumulator = 0;
 
     // Position camera based on simulation's initial player position
@@ -1223,18 +1459,12 @@ export class GameScene extends Phaser.Scene {
     // Prevent double-starts
     if (this.isStarting) return;
 
-    // Check if wallet is connected
-    if (!isWalletConnected()) {
-      this.showSpeechBubble('Connect your\nwallet first!');
-      // Set isStarting briefly to prevent spam calls while key is held
-      this.isStarting = true;
-      setTimeout(() => {
-        this.isStarting = false;
-      }, 500);
-      return;
-    }
-
     this.isStarting = true;
+    // Pre-warm audio to avoid first-jump hitch
+    this.initAudio();
+    if (this.audioContext && this.audioContext.state === 'suspended') {
+      void this.audioContext.resume();
+    }
 
     const DEV_MODE = false;
 
@@ -1252,8 +1482,9 @@ export class GameScene extends Phaser.Scene {
         });
       } else {
         // Fetch seed from backend NOW - this starts the server-side timer
-        const pubkey = getConnectedPubkey();
-        const { run_id, seed } = await startRun(pubkey || 'test_player', getDiscordName());
+        const pubkey = getConnectedPubkey() || getGuestPubkey();
+        const discordName = getDiscordName() || 'Guest';
+        const { run_id, seed } = await startRun(pubkey, discordName);
         this.runId = run_id;
         this.seedHex = seed;
 
@@ -1266,7 +1497,6 @@ export class GameScene extends Phaser.Scene {
 
       // Reset inputs for fresh run
       this.inputs = [];
-      this.inputPoolIndex = 0;
       this.accumulator = 0;
 
       // Reset score display for new run
@@ -1356,6 +1586,7 @@ export class GameScene extends Phaser.Scene {
     this.replayIndex = 0;
     this.replayPlayerName = replayData.discordName || `${replayData.pubkey.slice(0, 4)}...${replayData.pubkey.slice(-4)}`;
     this.replayScore = replayData.score;
+    this.lastReplayScoreDisplayed = -1;
 
     // Start hotel name counter at random position and clear assignments
     this.hotelNameCounter = Math.floor(Math.random() * this.hotelNames.length);
@@ -1372,7 +1603,6 @@ export class GameScene extends Phaser.Scene {
     });
 
     this.inputs = [];
-    this.inputPoolIndex = 0;
     this.accumulator = 0;
 
     // Position camera based on simulation's initial player position
@@ -1504,14 +1734,13 @@ export class GameScene extends Phaser.Scene {
       this.currentInput.jump = this.cursors.up?.isDown || this.spaceKey.isDown || this.wKey.isDown;
       this.currentInput.slide = this.cursors.down?.isDown || this.sKey.isDown;
 
-      // Record input using pre-allocated pool (no GC allocation)
-      const poolInput = this.inputPool[this.inputPoolIndex];
-      poolInput.left = this.currentInput.left;
-      poolInput.right = this.currentInput.right;
-      poolInput.jump = this.currentInput.jump;
-      poolInput.slide = this.currentInput.slide;
-      this.inputs.push(poolInput);
-      this.inputPoolIndex = (this.inputPoolIndex + 1) % this.inputPool.length;
+      // Record input as bitmask (no per-tick object allocation)
+      const inputBits =
+        (this.currentInput.left ? 1 : 0) |
+        (this.currentInput.right ? 2 : 0) |
+        (this.currentInput.jump ? 4 : 0) |
+        (this.currentInput.slide ? 8 : 0);
+      this.inputs.push(inputBits);
 
       // Advance simulation
       const alive = this.simulation.tick(this.currentInput);
@@ -1534,8 +1763,22 @@ export class GameScene extends Phaser.Scene {
     const lerpFactor = 1 - Math.pow(0.02, delta / 16.67); // ~0.02 per frame at 60fps (slower)
     this.cameraY += (this.cameraTargetY - this.cameraY) * lerpFactor;
 
-    // Render current state
-    this.render();
+    // Clamp camera so it never reveals empty space below buildings
+    // Buildings extend screenH + 500 below platform.y (~0), so camera can pan down ~400px max
+    const maxCameraY = 400;
+    if (this.cameraY > maxCameraY) this.cameraY = maxCameraY;
+
+    // Render current state (throttled when movement is tiny)
+    const scrollDelta = Math.abs(scrollX - this.lastRenderScrollX);
+    const cameraDelta = Math.abs(this.cameraY - this.lastRenderCameraY);
+    const now = performance.now();
+    const minFrameMs = this.qualityLevel === 'low' ? 50 : this.qualityLevel === 'medium' ? 33 : 16;
+    if (scrollDelta > 0.5 || cameraDelta > 0.5 || now - this.lastRenderTick > minFrameMs) {
+      this.lastRenderScrollX = scrollX;
+      this.lastRenderCameraY = this.cameraY;
+      this.lastRenderTick = now;
+      this.render();
+    }
   }
 
   private updateIdleState(delta: number): void {
@@ -1554,7 +1797,17 @@ export class GameScene extends Phaser.Scene {
 
     // Render the game world (same as gameplay, but simulation not ticking)
     if (this.simulation) {
-      this.render();
+      const scrollX = fromFixed(this.simulation.getState().scrollX);
+      const scrollDelta = Math.abs(scrollX - this.lastRenderScrollX);
+      const cameraDelta = Math.abs(this.cameraY - this.lastRenderCameraY);
+      const now = performance.now();
+      const minFrameMs = this.qualityLevel === 'low' ? 70 : this.qualityLevel === 'medium' ? 50 : 33;
+      if (scrollDelta > 0.5 || cameraDelta > 0.5 || now - this.lastRenderTick > minFrameMs) {
+        this.lastRenderScrollX = scrollX;
+        this.lastRenderCameraY = this.cameraY;
+        this.lastRenderTick = now;
+        this.render();
+      }
     }
   }
 
@@ -1602,14 +1855,31 @@ export class GameScene extends Phaser.Scene {
     const lerpFactor = 1 - Math.pow(0.02, delta / 16.67);
     this.cameraY += (this.cameraTargetY - this.cameraY) * lerpFactor;
 
-    // Update replay progress in the display
+    // Clamp camera so it never reveals empty space below buildings
+    const maxCameraY = 400;
+    if (this.cameraY > maxCameraY) this.cameraY = maxCameraY;
+
+    // Update replay progress in the display (only when score changes)
     if (this.replayText) {
       const currentScore = this.simulation.getScore();
-      this.replayText.setText(`REPLAY: ${this.replayPlayerName} - Score: ${currentScore.toLocaleString()} / ${this.replayScore.toLocaleString()}`);
+      if (currentScore !== this.lastReplayScoreDisplayed) {
+        this.lastReplayScoreDisplayed = currentScore;
+        this.replayText.setText(`REPLAY: ${this.replayPlayerName} - Score: ${currentScore.toLocaleString()} / ${this.replayScore.toLocaleString()}`);
+      }
     }
 
-    // Render current state
-    this.render();
+    // Render current state (throttled when movement is tiny)
+    const scrollX = fromFixed(state.scrollX);
+    const scrollDelta = Math.abs(scrollX - this.lastRenderScrollX);
+    const cameraDelta = Math.abs(this.cameraY - this.lastRenderCameraY);
+    const now = performance.now();
+    const minFrameMs = this.qualityLevel === 'low' ? 50 : this.qualityLevel === 'medium' ? 33 : 16;
+    if (scrollDelta > 0.5 || cameraDelta > 0.5 || now - this.lastRenderTick > minFrameMs) {
+      this.lastRenderScrollX = scrollX;
+      this.lastRenderCameraY = this.cameraY;
+      this.lastRenderTick = now;
+      this.render();
+    }
   }
 
   private drawRooftopSign(x: number, y: number, width: number, height: number, bgColor: number, worldX: number = 0): void {
@@ -1981,20 +2251,41 @@ export class GameScene extends Phaser.Scene {
           this.tutorialSignTexts.push(t);
         }
         // SPACE label
-        this.tutorialSignTexts[textIndex].setText('SPACE');
-        this.tutorialSignTexts[textIndex].setStyle({ fontSize: '10px', color: '#ffffff', fontFamily: 'monospace', fontStyle: 'bold' });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'SPACE',
+          '10px|monospace|bold|ffffff',
+          { fontSize: '10px', color: '#ffffff', fontFamily: 'monospace', fontStyle: 'bold' }
+        );
         this.tutorialSignTexts[textIndex].setPosition(signX + 50, keysY + 12);
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
         // D label
-        this.tutorialSignTexts[textIndex].setText('D');
-        this.tutorialSignTexts[textIndex].setStyle({ fontSize: '14px', color: '#ffffff', fontFamily: 'monospace', fontStyle: 'bold' });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'D',
+          '14px|monospace|bold|ffffff',
+          { fontSize: '14px', color: '#ffffff', fontFamily: 'monospace', fontStyle: 'bold' }
+        );
         this.tutorialSignTexts[textIndex].setPosition(signX + 129, keysY + 12);
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
         // START label
-        this.tutorialSignTexts[textIndex].setText('START');
-        this.tutorialSignTexts[textIndex].setStyle({ fontSize: '16px', color: '#ffdd44', fontFamily: 'monospace', fontStyle: 'bold' });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'START',
+          '16px|monospace|bold|ffdd44',
+          { fontSize: '16px', color: '#ffdd44', fontFamily: 'monospace', fontStyle: 'bold' }
+        );
         this.tutorialSignTexts[textIndex].setPosition(signX + sign.width / 2, signY + sign.height - 18);
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
@@ -2029,14 +2320,21 @@ export class GameScene extends Phaser.Scene {
           this.tutorialSignTexts.push(t);
         }
         // CONTROLS label - white with dark border, pixel art font
-        this.tutorialSignTexts[textIndex].setText('CONTROLS');
-        this.tutorialSignTexts[textIndex].setStyle({
-          fontSize: '12px',
-          color: '#ffffff',
-          fontFamily: '"Press Start 2P", monospace',
-          stroke: '#2a1a10',
-          strokeThickness: 3,
-        });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'CONTROLS',
+          '12px|Press Start 2P|ffffff|stroke',
+          {
+            fontSize: '12px',
+            color: '#ffffff',
+            fontFamily: '"Press Start 2P", monospace',
+            stroke: '#2a1a10',
+            strokeThickness: 3,
+          }
+        );
         this.tutorialSignTexts[textIndex].setPosition(Math.round(centerX), Math.round(signY + sign.height - 20));
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
@@ -2049,16 +2347,23 @@ export class GameScene extends Phaser.Scene {
           t.setDepth(50);
           this.tutorialSignTexts.push(t);
         }
-        this.tutorialSignTexts[textIndex].setText('You can\ndouble-jump\ntoo!');
-        this.tutorialSignTexts[textIndex].setStyle({
-          fontSize: '10px',
-          color: '#ffffff',
-          fontFamily: '"Press Start 2P", monospace',
-          stroke: '#2a1a10',
-          strokeThickness: 3,
-          align: 'center',
-          lineSpacing: 4,
-        });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'You can\ndouble-jump\ntoo!',
+          '10px|Press Start 2P|ffffff|doublejump',
+          {
+            fontSize: '10px',
+            color: '#ffffff',
+            fontFamily: '"Press Start 2P", monospace',
+            stroke: '#2a1a10',
+            strokeThickness: 3,
+            align: 'center',
+            lineSpacing: 4,
+          }
+        );
         this.tutorialSignTexts[textIndex].setPosition(Math.round(signX + sign.width / 2), Math.round(signY + sign.height / 2));
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
@@ -2079,14 +2384,28 @@ export class GameScene extends Phaser.Scene {
           this.tutorialSignTexts.push(t);
         }
         // D label
-        this.tutorialSignTexts[textIndex].setText('D');
-        this.tutorialSignTexts[textIndex].setStyle({ fontSize: '14px', color: '#ffffff', fontFamily: 'monospace', fontStyle: 'bold' });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'D',
+          '14px|monospace|bold|ffffff',
+          { fontSize: '14px', color: '#ffffff', fontFamily: 'monospace', fontStyle: 'bold' }
+        );
         this.tutorialSignTexts[textIndex].setPosition(Math.round(signX + 34), Math.round(keysY + 12));
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
         // DASH label
-        this.tutorialSignTexts[textIndex].setText('DASH');
-        this.tutorialSignTexts[textIndex].setStyle({ fontSize: '18px', color: '#ffaa44', fontFamily: 'monospace', fontStyle: 'bold' });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'DASH',
+          '18px|monospace|bold|ffaa44',
+          { fontSize: '18px', color: '#ffaa44', fontFamily: 'monospace', fontStyle: 'bold' }
+        );
         this.tutorialSignTexts[textIndex].setPosition(Math.round(signX + sign.width / 2), Math.round(signY + sign.height - 18));
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
@@ -2099,8 +2418,15 @@ export class GameScene extends Phaser.Scene {
           t.setDepth(50);
           this.tutorialSignTexts.push(t);
         }
-        this.tutorialSignTexts[textIndex].setText('GO!');
-        this.tutorialSignTexts[textIndex].setStyle({ fontSize: '24px', color: '#ffff44', fontFamily: 'monospace', fontStyle: 'bold' });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'GO!',
+          '24px|monospace|bold|ffff44',
+          { fontSize: '24px', color: '#ffff44', fontFamily: 'monospace', fontStyle: 'bold' }
+        );
         this.tutorialSignTexts[textIndex].setPosition(signX + sign.width / 2 - 10, signY + sign.height / 2);
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
@@ -2115,16 +2441,23 @@ export class GameScene extends Phaser.Scene {
           t.setDepth(50);
           this.tutorialSignTexts.push(t);
         }
-        this.tutorialSignTexts[textIndex].setText('Happy Holidays\nStellar Fam!');
-        this.tutorialSignTexts[textIndex].setStyle({
-          fontSize: '12px',
-          color: '#ffffff',
-          fontFamily: '"Press Start 2P", monospace',
-          stroke: '#2a1a10',
-          strokeThickness: 3,
-          align: 'center',
-          lineSpacing: 6,
-        });
+        this.updateCachedText(
+          this.tutorialSignTexts[textIndex],
+          this.tutorialSignTextCache,
+          this.tutorialSignStyleCache,
+          textIndex,
+          'Happy Holidays\nStellar Fam!',
+          '12px|Press Start 2P|happy',
+          {
+            fontSize: '12px',
+            color: '#ffffff',
+            fontFamily: '"Press Start 2P", monospace',
+            stroke: '#2a1a10',
+            strokeThickness: 3,
+            align: 'center',
+            lineSpacing: 6,
+          }
+        );
         this.tutorialSignTexts[textIndex].setPosition(Math.round(signX + sign.width / 2), Math.round(signY + sign.height / 2));
         this.tutorialSignTexts[textIndex].setVisible(true);
         textIndex++;
@@ -2142,15 +2475,14 @@ export class GameScene extends Phaser.Scene {
     // Stop walking animation
     this.playerSprite.stop();
 
-    // Freeze camera and scroll position
-    this.frozenCameraY = this.cameraY;
+    // Freeze horizontal scroll only — camera Y keeps following
     this.frozenScrollX = fromFixed(this.simulation.getState().scrollX);
 
     // Start death fall from current position with current velocities
     const state = this.simulation.getState();
     this.deathX = fromFixed(state.player.x);
     this.deathY = fromFixed(state.player.y);
-    this.deathVelocityX = fromFixed(state.player.vx) * 0.5; // Keep some horizontal momentum
+    this.deathVelocityX = fromFixed(state.player.vx) * 0.5;
     this.deathVelocityY = fromFixed(state.player.vy);
   }
 
@@ -2162,22 +2494,6 @@ export class GameScene extends Phaser.Scene {
     // Apply gravity to death fall
     this.deathVelocityY += 1.5;
     this.deathY += this.deathVelocityY * dt;
-
-    // Continue spawning trail during death (while still moving)
-    if (Math.abs(this.deathVelocityX) > 2 || Math.abs(this.deathVelocityY) > 2) {
-      this.goldenTrail.push({
-        x: this.deathX + 14,
-        y: this.deathY + 10,
-        vx: 0,
-        vy: 0,
-        life: 1.0,
-        size: 0,
-      });
-      // Keep max 60 points
-      while (this.goldenTrail.length > 60) {
-        this.goldenTrail.shift();
-      }
-    }
 
     // Check for wall collision BEFORE moving horizontally
     const state = this.simulation.getState();
@@ -2193,14 +2509,12 @@ export class GameScene extends Phaser.Scene {
       const platTop = fromFixed(platform.y);
       const playerTop = this.deathY;
 
-      // Would we hit this wall?
       if (
         nextRight > platLeft &&
         nextX < platLeft &&
-        playerBottom > platTop && // Player's feet are below rooftop
-        playerTop < 2000 // Player's head is above building bottom
+        playerBottom > platTop &&
+        playerTop < 2000
       ) {
-        // Stop at the wall
         this.deathX = platLeft - playerWidth;
         this.deathVelocityX = 0;
         blocked = true;
@@ -2208,19 +2522,24 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    // Only move if not blocked
     if (!blocked) {
       this.deathX += this.deathVelocityX * dt;
-      // Gradually slow down horizontal velocity
       this.deathVelocityX *= 0.995;
     }
 
-    // Render with frozen camera (render() now handles isDying state)
+    // Camera keeps following Santa during death (same lerp as gameplay)
+    this.cameraTargetY = this.deathY - this.scale.height / 3;
+    const lerpFactor = 1 - Math.pow(0.02, delta / 16.67);
+    this.cameraY += (this.cameraTargetY - this.cameraY) * lerpFactor;
+    const maxCameraY = 400;
+    if (this.cameraY > maxCameraY) this.cameraY = maxCameraY;
+
+    // Render every frame during death
     this.render();
 
-    // Check if Santa has fallen off screen
-    const playerScreenY = this.deathY + (-this.frozenCameraY) + fromFixed(Constants.PLAYER_HEIGHT) / 2;
-    if (playerScreenY > this.scale.height + 200) {
+    // When Santa falls off screen, end the game immediately
+    const playerScreenY = this.deathY + (-this.cameraY) + playerHeight / 2;
+    if (playerScreenY > this.scale.height + 100) {
       this.isDying = false;
       this.endGame();
     }
@@ -2228,19 +2547,23 @@ export class GameScene extends Phaser.Scene {
 
   private render(): void {
     const state = this.simulation.getState();
-    // Use frozen values when dying, live values otherwise
+    // Freeze horizontal scroll during death, camera Y always live
+    // Round to whole pixels to prevent sub-pixel blurriness on pixel art
     const scrollX = this.isDying ? this.frozenScrollX : fromFixed(state.scrollX);
-    const cameraOffsetY = this.isDying ? -this.frozenCameraY : -this.cameraY;
+    const cameraOffsetY = Math.round(-this.cameraY);
 
     // Cache screen dimensions to avoid repeated property access
     const screenW = this.scale.width;
     const screenH = this.scale.height;
 
+    const isLowQuality = this.qualityLevel === 'low';
+    const isMediumQuality = this.qualityLevel === 'medium';
+
     // Update flicker time for window animations
     this.flickerTime += 0.016; // ~60fps
 
-    // Player appears at 1/3 screen width
-    const playerScreenX = screenW / 3;
+    // Player appears at 1/3 screen width (rounded to avoid sub-pixel blur)
+    const playerScreenX = Math.round(screenW / 3);
 
     // Clear dynamic background graphics (static sky is cached in skyTexture)
     this.backgroundGraphics.clear();
@@ -2267,62 +2590,39 @@ export class GameScene extends Phaser.Scene {
 
     // NOTE: Bokeh orbs are now cached in skyTexture
 
-    // Layer 1: Far distant mountains (smallest, darkest)
-    // Draw two copies for seamless wrapping - one exits left as another enters from right
-    const far2Parallax = scrollX * 0.008;
-    const far2BaseY = screenH * 0.38 + cameraOffsetY * 0.01;
-    const far2Wrap = 1200;
-    const far2X = -(far2Parallax % far2Wrap);
-    const far2Peaks = [
-      { x: 0.15, h: 0.5 }, { x: 0.35, h: 0.7 }, { x: 0.55, h: 0.55 }, { x: 0.8, h: 0.65 },
-    ];
-    this.drawJaggedMountain(far2X, far2BaseY, far2Peaks, 0x101218, screenW + 300, 3, 111);
-    this.drawMountainLights(far2X, far2BaseY, far2Peaks, screenW + 300, 8, 111, 0.3);
-    this.drawJaggedMountain(far2X + far2Wrap, far2BaseY, far2Peaks, 0x101218, screenW + 300, 3, 111);
-    this.drawMountainLights(far2X + far2Wrap, far2BaseY, far2Peaks, screenW + 300, 8, 111, 0.3);
+    // Layer 1: Far distant mountains (cached tile sprites)
+    // Vertical parallax: negate so backgrounds stay nearly fixed when camera pans
+    if (this.far2MountainSprite) {
+      this.far2MountainSprite.setPosition(0, Math.round(cameraOffsetY * 0.005));
+      this.far2MountainSprite.setSize(screenW, screenH + 100);
+      this.far2MountainSprite.tilePositionX = Math.round(scrollX * 0.008);
+    }
 
-    // Layer 2: Far mountains
-    const farParallax = scrollX * 0.012;
-    const farBaseY = screenH * 0.4 + cameraOffsetY * 0.015;
-    const farWrap = 1000;
-    const farX = -(farParallax % farWrap);
-    const farPeaks = [
-      { x: 0.1, h: 0.6 }, { x: 0.3, h: 0.85 }, { x: 0.5, h: 0.65 }, { x: 0.7, h: 0.75 }, { x: 0.9, h: 0.5 },
-    ];
-    this.drawJaggedMountain(farX, farBaseY, farPeaks, 0x141620, screenW + 250, 4, 222);
-    this.drawMountainLights(farX, farBaseY, farPeaks, screenW + 250, 12, 222, 0.4);
-    this.drawJaggedMountain(farX + farWrap, farBaseY, farPeaks, 0x141620, screenW + 250, 4, 222);
-    this.drawMountainLights(farX + farWrap, farBaseY, farPeaks, screenW + 250, 12, 222, 0.4);
+    // Layer 2: Far mountains (cached tile sprites)
+    if (this.farMountainSprite) {
+      this.farMountainSprite.setPosition(0, Math.round(cameraOffsetY * 0.008));
+      this.farMountainSprite.setSize(screenW, screenH + 100);
+      this.farMountainSprite.tilePositionX = Math.round(scrollX * 0.012);
+    }
 
-    // Layer 3: Mid mountains (larger, more detail)
-    const midParallax = scrollX * 0.018;
-    const midBaseY = screenH * 0.42 + cameraOffsetY * 0.025;
-    const midWrap = 900;
-    const midX = -(midParallax % midWrap);
-    const midPeaks = [
-      { x: 0.2, h: 0.75 }, { x: 0.45, h: 0.95 }, { x: 0.65, h: 0.7 }, { x: 0.85, h: 0.8 },
-    ];
-    this.drawJaggedMountain(midX, midBaseY, midPeaks, 0x181a28, screenW + 200, 5, 333);
-    this.drawMountainLights(midX, midBaseY, midPeaks, screenW + 200, 18, 333, 0.5);
-    this.drawJaggedMountain(midX + midWrap, midBaseY, midPeaks, 0x181a28, screenW + 200, 5, 333);
-    this.drawMountainLights(midX + midWrap, midBaseY, midPeaks, screenW + 200, 18, 333, 0.5);
+    // Layer 3: Mid mountains (cached tile sprites)
+    if (this.midMountainSprite) {
+      this.midMountainSprite.setPosition(0, Math.round(cameraOffsetY * 0.012));
+      this.midMountainSprite.setSize(screenW, screenH + 100);
+      this.midMountainSprite.tilePositionX = Math.round(scrollX * 0.018);
+    }
 
-    // Layer 4: Near mountains (closest, most detail)
-    const nearParallax = scrollX * 0.025;
-    const nearBaseY = screenH * 0.44 + cameraOffsetY * 0.035;
-    const nearWrap = 800;
-    const nearX = -(nearParallax % nearWrap);
-    const nearPeaks = [
-      { x: 0.15, h: 0.7 }, { x: 0.4, h: 1.0 }, { x: 0.6, h: 0.8 }, { x: 0.8, h: 0.85 },
-    ];
-    this.drawJaggedMountain(nearX, nearBaseY, nearPeaks, 0x1c1e30, screenW + 150, 6, 444);
-    this.drawMountainLights(nearX, nearBaseY, nearPeaks, screenW + 150, 25, 444, 0.6);
-    this.drawJaggedMountain(nearX + nearWrap, nearBaseY, nearPeaks, 0x1c1e30, screenW + 150, 6, 444);
-    this.drawMountainLights(nearX + nearWrap, nearBaseY, nearPeaks, screenW + 150, 25, 444, 0.6);
+    // Layer 4: Near mountains (cached tile sprites)
+    if (this.nearMountainSprite) {
+      this.nearMountainSprite.setPosition(0, Math.round(cameraOffsetY * 0.018));
+      this.nearMountainSprite.setSize(screenW, screenH + 100);
+      this.nearMountainSprite.tilePositionX = Math.round(scrollX * 0.025);
+    }
 
     // Low fog in front of mountains
+    const mountainFogY = screenH * 0.44 + cameraOffsetY * 0.035;
     this.backgroundGraphics.fillStyle(0x2a2f4f, 0.2);
-    this.backgroundGraphics.fillRect(0, nearBaseY - 30, screenW, 100)
+    this.backgroundGraphics.fillRect(0, mountainFogY - 30, screenW, 100);
 
     // Neon radio tower - fixed position with parallax (slow, distant)
     const towerParallax = scrollX * 0.015;
@@ -2336,7 +2636,7 @@ export class GameScene extends Phaser.Scene {
 
     // FAR background layer - very dark silhouettes (parallax 0.05)
     const farParallaxX = scrollX * 0.05;
-    const farSpacing = 400;
+    const farSpacing = isLowQuality ? 520 : isMediumQuality ? 450 : 400;
     const farNumBuildings = Math.ceil(screenW / farSpacing) + 3;
     this.backgroundGraphics.fillStyle(0x0c0c14); // Darker for more contrast
     for (let i = 0; i < farNumBuildings; i++) {
@@ -2347,173 +2647,99 @@ export class GameScene extends Phaser.Scene {
       const buildingHeight = 150 + ((buildingIndex * 47) % 200);
       const buildingWidth = 180 + ((buildingIndex * 29) % 120);
       const baseY = screenH * 0.45 + cameraOffsetY * 0.05;
-      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, buildingHeight + 300);
+      this.backgroundGraphics.fillRect(buildingX, baseY - buildingHeight, buildingWidth, screenH - (baseY - buildingHeight) + 100);
     }
     // Haze in front of far layer (full height, stronger near horizon)
     const farLayerY = screenH * 0.45 + cameraOffsetY * 0.05;
-    const farHaze = [
-      { color: 0x4b5cff, alpha: 0.04 },
-      { color: 0x6a3aaa, alpha: 0.03 },
-    ];
-    for (const haze of farHaze) {
-      this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
+    if (isLowQuality) {
+      this.backgroundGraphics.fillStyle(0x4b5cff, 0.03);
       this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
+    } else {
+      const farHaze = [
+        { color: 0x4b5cff, alpha: 0.04 },
+        { color: 0x6a3aaa, alpha: 0.03 },
+      ];
+      for (const haze of farHaze) {
+        this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
+        this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
+      }
     }
     // Slightly stronger band centered on horizon
     this.backgroundGraphics.fillStyle(0x5f7bff, 0.07);
     this.backgroundGraphics.fillRect(0, farLayerY - 80, screenW, 180);
 
-    // MID background layer - darker silhouettes with neon window lights (parallax 0.1)
-    const midParallaxX = scrollX * 0.1;
-    const midSpacing = 300;
-    const midNumBuildings = Math.ceil(screenW / midSpacing) + 3;
-    // Background neon colors (dimmer versions for distance)
-    const bgNeonColors = [0x3a1830, 0x182838, 0x301838, 0x183030, 0x382818, 0x381820];
-    for (let i = 0; i < midNumBuildings; i++) {
-      const baseX = i * midSpacing;
-      const offsetX = midParallaxX % midSpacing;
-      const buildingX = baseX - offsetX;
-
-      // Skip buildings completely off-screen (viewport culling)
-      if (buildingX > screenW + 50) continue;
-
-      const buildingIndex = Math.floor((midParallaxX + baseX) / midSpacing);
-      const buildingHeight = 180 + ((buildingIndex * 41) % 250);
-      const buildingWidth = 140 + ((buildingIndex * 31) % 100);
-
-      // Also skip if right edge is off left side
-      if (buildingX + buildingWidth < -50) continue;
-
-      const baseY = screenH * 0.5 + cameraOffsetY * 0.1;
-      const roofY = baseY - buildingHeight;
-      const midSnowDepth = 10;
-
-      // Building body - extends to bottom of viewport
-      this.backgroundGraphics.fillStyle(0x12121a);
-      this.backgroundGraphics.fillRect(buildingX, roofY, buildingWidth, screenH + 300 - roofY);
-
-      // Snow on rooftop
-      this.backgroundGraphics.fillStyle(0xf0f0f8);
-      this.backgroundGraphics.fillRect(buildingX, roofY - midSnowDepth, buildingWidth, midSnowDepth);
-
-      // Window grid - simplified (no glow bloom, just windows)
-      // Windows extend from roof down to bottom of screen
-      const windowStartY = roofY + 20;
-      const midMaxRows = Math.ceil((screenH + 100 - windowStartY) / 40);
-      for (let wy = 0; wy < midMaxRows; wy++) {
-        const windowY = windowStartY + wy * 40;
-        if (windowY > screenH + 50) break; // Stop if below viewport
-        for (let wx = 0; wx < buildingWidth / 35; wx++) {
-          const windowX = buildingX + 10 + wx * 35;
-          if (windowX + 12 > buildingX + buildingWidth - 10) continue;
-          if ((buildingIndex + wx + wy) % 3 !== 0) {
-            const colorIdx = (buildingIndex + wx * 3 + wy * 7) % bgNeonColors.length;
-            this.backgroundGraphics.fillStyle(bgNeonColors[colorIdx]);
-            this.backgroundGraphics.fillRect(windowX, windowY, 12, 16);
-          }
-        }
-      }
+    // MID background layer - cached tile sprite
+    if (this.midBuildingsSprite) {
+      this.midBuildingsSprite.setPosition(0, Math.round(cameraOffsetY * 0.06));
+      this.midBuildingsSprite.setSize(screenW, screenH + 100);
+      this.midBuildingsSprite.tilePositionX = Math.round(scrollX * 0.1);
     }
-    // Haze in front of mid layer (full height, stronger near horizon)
+    // Haze in front of mid layer (drawn on midHazeGraphics at depth -15)
+    this.midHazeGraphics.clear();
     const midLayerY = screenH * 0.5 + cameraOffsetY * 0.1;
-    const midHaze = [
-      { color: 0x5f7bff, alpha: 0.05 },
-      { color: 0x7a4cff, alpha: 0.04 },
-    ];
-    for (const haze of midHaze) {
-      this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
-      this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
-    }
-    this.backgroundGraphics.fillStyle(0x7a4cff, 0.09);
-    this.backgroundGraphics.fillRect(0, midLayerY - 90, screenW, 200);
-
-    // NEAR background layer - more detailed silhouettes with brighter neon (parallax 0.15)
-    const nearParallaxX = scrollX * 0.15;
-    const nearSpacing = 250;
-    const nearNumBuildings = Math.ceil(screenW / nearSpacing) + 3;
-    // Brighter neon colors for near layer
-    const nearNeonColors = [0x5a2850, 0x284058, 0x482858, 0x285048, 0x584028, 0x582830];
-    for (let i = 0; i < nearNumBuildings; i++) {
-      const baseX = i * nearSpacing;
-      const offsetX = nearParallaxX % nearSpacing;
-      const buildingX = baseX - offsetX;
-
-      // Skip buildings completely off-screen (viewport culling)
-      if (buildingX > screenW + 50) continue;
-
-      const buildingIndex = Math.floor((nearParallaxX + baseX) / nearSpacing);
-      const buildingHeight = 200 + ((buildingIndex * 37) % 280);
-      const buildingWidth = 120 + ((buildingIndex * 23) % 80);
-
-      // Also skip if right edge is off left side
-      if (buildingX + buildingWidth < -50) continue;
-
-      const baseY = screenH * 0.55 + cameraOffsetY * 0.15;
-      const nearRoofY = baseY - buildingHeight;
-
-      const nearSnowDepth = 12;
-
-      // Building body - extends to bottom of viewport
-      this.backgroundGraphics.fillStyle(0x161620);
-      this.backgroundGraphics.fillRect(buildingX, nearRoofY, buildingWidth, screenH + 300 - nearRoofY);
-
-      // Snow on rooftop
-      this.backgroundGraphics.fillStyle(0xf8f8ff);
-      this.backgroundGraphics.fillRect(buildingX, nearRoofY - nearSnowDepth, buildingWidth, nearSnowDepth);
-
-      // Window grid - simplified (no glow bloom, just windows)
-      // Windows extend from roof down to bottom of screen
-      const nearWindowStartY = nearRoofY + 15;
-      const nearMaxRows = Math.ceil((screenH + 100 - nearWindowStartY) / 35);
-      for (let wy = 0; wy < nearMaxRows; wy++) {
-        const windowY = nearWindowStartY + wy * 35;
-        if (windowY > screenH + 50) break; // Stop if below viewport
-        for (let wx = 0; wx < (buildingWidth - 20) / 30; wx++) {
-          const windowX = buildingX + 15 + wx * 30;
-          if (windowX + 14 > buildingX + buildingWidth - 10) continue;
-          const lit = (buildingIndex + wx + wy * 2) % 4 !== 0;
-          if (lit) {
-            const colorIdx = (buildingIndex + wx * 5 + wy * 11) % nearNeonColors.length;
-            this.backgroundGraphics.fillStyle(nearNeonColors[colorIdx]);
-          } else {
-            this.backgroundGraphics.fillStyle(0x0a0a12);
-          }
-          this.backgroundGraphics.fillRect(windowX, windowY, 14, 20);
-        }
+    if (isLowQuality) {
+      this.midHazeGraphics.fillStyle(0x5f7bff, 0.04);
+      this.midHazeGraphics.fillRect(0, 0, screenW, screenH);
+    } else {
+      const midHaze = [
+        { color: 0x5f7bff, alpha: 0.05 },
+        { color: 0x7a4cff, alpha: 0.04 },
+      ];
+      for (const haze of midHaze) {
+        this.midHazeGraphics.fillStyle(haze.color, haze.alpha);
+        this.midHazeGraphics.fillRect(0, 0, screenW, screenH);
       }
     }
-    // Haze in front of near layer (separates from foreground)
-    const nearLayerY = screenH * 0.55 + cameraOffsetY * 0.15;
-    for (const haze of this.nearHaze) {
-      this.backgroundGraphics.fillStyle(haze.color, haze.alpha);
-      this.backgroundGraphics.fillRect(0, 0, screenW, screenH);
+    this.midHazeGraphics.fillStyle(0x7a4cff, 0.09);
+    this.midHazeGraphics.fillRect(0, midLayerY - 90, screenW, 200);
+
+    // NEAR background layer - cached tile sprite
+    if (this.nearBuildingsSprite) {
+      this.nearBuildingsSprite.setPosition(0, Math.round(cameraOffsetY * 0.1));
+      this.nearBuildingsSprite.setSize(screenW, screenH + 100);
+      this.nearBuildingsSprite.tilePositionX = Math.round(scrollX * 0.15);
     }
-    this.backgroundGraphics.fillStyle(0x77a2ff, 0.1);
-    this.backgroundGraphics.fillRect(0, nearLayerY - 100, screenW, 230);
+    // Haze in front of near layer (drawn on nearHazeGraphics at depth -5)
+    this.nearHazeGraphics.clear();
+    const nearLayerY = screenH * 0.55 + cameraOffsetY * 0.15;
+    if (isLowQuality) {
+      this.nearHazeGraphics.fillStyle(0x77a2ff, 0.05);
+      this.nearHazeGraphics.fillRect(0, 0, screenW, screenH);
+    } else {
+      for (const haze of this.nearHaze) {
+        this.nearHazeGraphics.fillStyle(haze.color, haze.alpha);
+        this.nearHazeGraphics.fillRect(0, 0, screenW, screenH);
+      }
+    }
+    this.nearHazeGraphics.fillStyle(0x77a2ff, 0.1);
+    this.nearHazeGraphics.fillRect(0, nearLayerY - 100, screenW, 230);
 
     // Update and draw snowflakes (pixel-style squares instead of circles)
     // Snow blows left relative to Santa's speed (appears to rush past as he runs)
     // When idle, snow just drifts gently
     const playerVx = this.isIdle ? 0 : fromFixed(state.player.vx);
     const snowHorizontalSpeed = playerVx * 0.60; // Scale down the effect
-
-    for (const flake of this.snowflakes) {
-      flake.y += flake.speed;
-      // Move snow left based on Santa's horizontal speed, plus gentle drift
-      flake.x -= snowHorizontalSpeed + Math.sin(flake.y * 0.01) * 0.3;
-
-      if (flake.y > screenH) {
-        flake.y = -5;
-        flake.x = Math.random() * screenW;
-      }
-      if (flake.x < 0) flake.x = screenW;
-      if (flake.x > screenW) flake.x = 0;
-
-      // Pixel-style snowflakes (squares)
-      // Use same parallax as near background layer (0.15) so snow sits in that depth layer
-      const size = Math.ceil(flake.size);
+    if (this.backgroundSnowEmitter) {
+      this.backgroundSnowEmitter.speedX = { min: -snowHorizontalSpeed - 20, max: -snowHorizontalSpeed + 20 };
+    } else {
       this.backgroundGraphics.fillStyle(0xffffff);
-      this.backgroundGraphics.fillRect(Math.floor(flake.x), Math.floor(flake.y + cameraOffsetY * 0.15), size, size);
+      for (const flake of this.snowflakes) {
+        flake.y += flake.speed;
+        // Move snow left based on Santa's horizontal speed, plus gentle drift
+        flake.x -= snowHorizontalSpeed + Math.sin(flake.y * 0.01) * 0.3;
+
+        if (flake.y > screenH) {
+          flake.y = -5;
+          flake.x = Math.random() * screenW;
+        }
+        if (flake.x < 0) flake.x = screenW;
+        if (flake.x > screenW) flake.x = 0;
+
+        // Pixel-style snowflakes (squares)
+        // Use same parallax as near background layer (0.15) so snow sits in that depth layer
+        const size = Math.ceil(flake.size);
+        this.backgroundGraphics.fillRect(Math.floor(flake.x), Math.floor(flake.y + cameraOffsetY * 0.15), size, size);
+      }
     }
 
     // Player position calculation
@@ -2535,7 +2761,7 @@ export class GameScene extends Phaser.Scene {
       playerSpriteX = playerScreenX + playerWidth / 2;
       playerSpriteY = playerWorldY + cameraOffsetY + playerHeight / 2 + santaYOffset;
     }
-    this.playerSprite.setPosition(playerSpriteX, playerSpriteY);
+    this.playerSprite.setPosition(Math.round(playerSpriteX), Math.round(playerSpriteY));
 
     // Flip Santa to face left briefly when slowdown starts (visual cue)
     const spriteScale = 3;
@@ -2583,8 +2809,7 @@ export class GameScene extends Phaser.Scene {
 
     // Draw buildings (platforms that extend far below screen)
     this.platformGraphics.clear();
-    // Dynamic building height - only draw what's visible (screen height + margin for camera movement)
-    const maxBuildingHeight = screenH + 500; // Only need to extend to bottom of screen + margin
+    this.trestleGraphics.clear();
 
     // Hide all hotel sign texts first, then show ones we need
     for (const text of this.hotelSignTexts) {
@@ -2603,6 +2828,20 @@ export class GameScene extends Phaser.Scene {
       sprite.setVisible(false);
     }
     let billboardSpriteIndex = 0;
+
+    // Hide cached building sprites first (reuse on visible platforms)
+    for (const sprite of this.buildingSprites.values()) {
+      sprite.setVisible(false);
+    }
+    for (const sprite of this.billboardFrameSprites.values()) {
+      sprite.setVisible(false);
+    }
+    for (const sprite of this.billboardStructureSprites.values()) {
+      sprite.setVisible(false);
+    }
+    for (const sprite of this.trainSprites.values()) {
+      sprite.setVisible(false);
+    }
 
     // Hide all tutorial sign texts first
     for (const text of this.tutorialSignTexts) {
@@ -2626,7 +2865,15 @@ export class GameScene extends Phaser.Scene {
       const colorIndex = platform.colorIndex || 0;
       const colors = this.buildingColorPalettes[colorIndex % this.buildingColorPalettes.length];
 
-      if (buildingType === 'train') {
+      // Building must always extend past screen bottom regardless of platform Y
+      const maxBuildingHeight = Math.max(screenH + 200, screenH - py + 200);
+
+      if (buildingType === 'billboard-top') {
+        // Billboard top walkway - visual is already drawn by the billboard below, skip rendering
+        // This platform only exists for collision detection
+      } else if (isLowQuality) {
+        this.drawSimpleBuilding(px, py, pw, maxBuildingHeight, colors);
+      } else if (buildingType === 'train') {
         // Train car with Merry Christmas sign (offset down so Santa walks on snow layer)
         this.drawTrain(px, py + 14, pw, maxBuildingHeight, trainTextIndex++, worldX);
       } else if (buildingType === 'billboard') {
@@ -2639,12 +2886,10 @@ export class GameScene extends Phaser.Scene {
           this.bannerCounter = (this.bannerCounter + 1) % this.bannerImages.length;
         }
         this.drawBillboard(px, py, pw, maxBuildingHeight, colors, bannerIndex, billboardSpriteIndex++, worldX);
-      } else if (buildingType === 'billboard-top') {
-        // Billboard top walkway - visual is already drawn by the billboard below, skip rendering
-        // This platform only exists for collision detection
       } else if (buildingType === 'clocktower') {
-        // Clock tower with spire
-        this.drawClockTower(px, py, pw, maxBuildingHeight, colors, worldX);
+        const sprite = this.getOrCreateBuildingSprite(worldX, 'clocktower', pw, colors, colorIndex, null);
+        sprite.setPosition(px, py);
+        sprite.setVisible(true);
       } else if (buildingType === 'hotel') {
         // Hotel with sign - assign sequential names, remember assignment by platform x
         let hotelIndex = this.hotelAssignments.get(worldX);
@@ -2654,10 +2899,14 @@ export class GameScene extends Phaser.Scene {
           this.hotelAssignments.set(worldX, hotelIndex);
           this.hotelNameCounter = (this.hotelNameCounter + 1) % this.hotelNames.length;
         }
-        this.drawHotel(px, py, pw, maxBuildingHeight, colors, hotelIndex, hotelTextIndex++, worldX);
+        const sprite = this.getOrCreateBuildingSprite(worldX, 'hotel', pw, colors, colorIndex, hotelIndex);
+        sprite.setPosition(px, py);
+        sprite.setVisible(true);
+        this.drawHotelSignText(px, py, pw, hotelIndex, hotelTextIndex++);
       } else {
-        // Standard building
-        this.drawStandardBuilding(px, py, pw, maxBuildingHeight, colors, worldX);
+        const sprite = this.getOrCreateBuildingSprite(worldX, 'standard', pw, colors, colorIndex, null);
+        sprite.setPosition(px, py);
+        sprite.setVisible(true);
       }
 
       // Draw tutorial signs on the first platform (tutorial roof at x=0)
@@ -2666,12 +2915,61 @@ export class GameScene extends Phaser.Scene {
       }
     }
 
-    // Spawn golden ray trail behind Santa (only when running, not idle)
+    // Cleanup cached building sprites to avoid unbounded growth
+    if (this.buildingSprites.size > 150) {
+      for (const [key, sprite] of this.buildingSprites) {
+        if (!sprite.visible) {
+          sprite.destroy();
+          this.buildingSprites.delete(key);
+          if (this.buildingSprites.size <= 120) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (this.billboardFrameSprites.size > 120) {
+      for (const [key, sprite] of this.billboardFrameSprites) {
+        if (!sprite.visible) {
+          sprite.destroy();
+          this.billboardFrameSprites.delete(key);
+          if (this.billboardFrameSprites.size <= 90) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (this.trainSprites.size > 120) {
+      for (const [key, sprite] of this.trainSprites) {
+        if (!sprite.visible) {
+          sprite.destroy();
+          this.trainSprites.delete(key);
+          if (this.trainSprites.size <= 90) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (this.billboardStructureSprites.size > 120) {
+      for (const [key, sprite] of this.billboardStructureSprites) {
+        if (!sprite.visible) {
+          sprite.destroy();
+          this.billboardStructureSprites.delete(key);
+          if (this.billboardStructureSprites.size <= 90) {
+            break;
+          }
+        }
+      }
+    }
+
+    // Spawn golden ray trail behind Santa (only when running/dying, not idle)
     // Store in WORLD coordinates so trail follows Santa's actual path
-    const trailVx = fromFixed(state.player.vx);
-    const trailVy = Math.abs(fromFixed(state.player.vy));
-    const trailWorldX = fromFixed(state.player.x);
-    const trailWorldY = fromFixed(state.player.y);
+    const trailWorldX = this.isDying ? this.deathX : fromFixed(state.player.x);
+    const trailWorldY = this.isDying ? this.deathY : fromFixed(state.player.y);
+    const trailVx = this.isDying ? Math.abs(this.deathVelocityX) : fromFixed(state.player.vx);
+    const trailVy = this.isDying ? Math.abs(this.deathVelocityY) : Math.abs(fromFixed(state.player.vy));
     // Show trail when moving horizontally OR falling/jumping (not just idle)
     if (!this.isIdle && (trailVx > 2 || trailVy > 2)) {
       // Add point every frame for smooth trail (spawn 14px inside Santa)
@@ -2683,8 +2981,9 @@ export class GameScene extends Phaser.Scene {
         life: 1.0,
         size: 0,
       });
-      // Limit trail length
-      while (this.goldenTrail.length > 60) {
+      // Limit trail length based on quality
+      const trailLimit = this.qualityLevel === 'low' ? 30 : this.qualityLevel === 'medium' ? 45 : 60;
+      while (this.goldenTrail.length > trailLimit) {
         this.goldenTrail.shift();
       }
     }
@@ -2712,6 +3011,7 @@ export class GameScene extends Phaser.Scene {
         const smoothPoints: { wx: number; wy: number; sx: number; sy: number; life: number }[] = [];
 
         // Interpolate between points for smoothness
+        const tStep = this.qualityLevel === 'low' ? 0.5 : (this.qualityLevel === 'medium' ? 0.33 : 0.25);
         for (let i = 0; i < trailPoints.length - 1; i++) {
           const p0 = trailPoints[Math.max(0, i - 1)];
           const p1 = trailPoints[i];
@@ -2719,7 +3019,7 @@ export class GameScene extends Phaser.Scene {
           const p3 = trailPoints[Math.min(trailPoints.length - 1, i + 2)];
 
           // Add interpolated points
-          for (let t = 0; t < 1; t += 0.25) {
+          for (let t = 0; t < 1; t += tStep) {
             const t2 = t * t;
             const t3 = t2 * t;
             const wx = 0.5 * ((2 * p1.wx) + (-p0.wx + p2.wx) * t + (2 * p0.wx - 5 * p1.wx + 4 * p2.wx - p3.wx) * t2 + (-p0.wx + 3 * p1.wx - 3 * p2.wx + p3.wx) * t3);
@@ -2784,59 +3084,82 @@ export class GameScene extends Phaser.Scene {
     }
 
     // Draw Santa's shadow on the ground
-    // Find the ground Y (use player's grounded state to determine shadow position)
-    const playerBottom = fromFixed(state.player.y) + playerHeight;
-    const groundY = playerBottom + cameraOffsetY + 10; // Where Santa's feet would touch ground (offset for visual alignment)
+    const shadowSourceY = this.isDying ? this.deathY : fromFixed(state.player.y);
+    const playerBottom = shadowSourceY + playerHeight;
+    const groundY = playerBottom + cameraOffsetY + 10;
     this.drawSantaShadow(playerSpriteX, playerSpriteY, groundY);
 
     // Draw foreground blurry snow (large, soft particles close to camera for depth)
     // Screen-fixed - doesn't move with camera
-    this.foregroundSnowGraphics.clear();
-    for (const flake of this.foregroundSnow) {
-      flake.y += flake.speed;
-      flake.x -= snowHorizontalSpeed * 1.5 + Math.sin(flake.y * 0.005) * 0.5;
+    if (this.foregroundSnowEmitter) {
+      const speedX = -snowHorizontalSpeed * 1.5;
+      this.foregroundSnowEmitter.speedX = { min: speedX - 40, max: speedX + 40 };
+    } else {
+      this.foregroundSnowGraphics.clear();
+      for (const flake of this.foregroundSnow) {
+        flake.y += flake.speed;
+        flake.x -= snowHorizontalSpeed * 1.5 + Math.sin(flake.y * 0.005) * 0.5;
 
-      if (flake.y > screenH + 50) {
-        flake.y = -flake.size;
-        flake.x = Math.random() * screenW;
+        if (flake.y > screenH + 50) {
+          flake.y = -flake.size;
+          flake.x = Math.random() * screenW;
+        }
+        if (flake.x < -flake.size) flake.x = screenW + flake.size;
+        if (flake.x > screenW + flake.size) flake.x = -flake.size;
+
+        // Pure screen coordinates - no camera offset
+        const cx = Math.floor(flake.x);
+        const cy = Math.floor(flake.y);
+        const size = flake.size;
+        if (!isLowQuality) {
+          // Outer soft glow
+          this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.3);
+          this.foregroundSnowGraphics.fillCircle(cx, cy, size);
+        }
+        if (!isLowQuality && !isMediumQuality) {
+          // Middle layer
+          this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.5);
+          this.foregroundSnowGraphics.fillCircle(cx, cy, size * 0.7);
+        }
+        // Inner bright core
+        this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.8);
+        this.foregroundSnowGraphics.fillCircle(cx, cy, size * 0.4);
       }
-      if (flake.x < -flake.size) flake.x = screenW + flake.size;
-      if (flake.x > screenW + flake.size) flake.x = -flake.size;
-
-      // Pure screen coordinates - no camera offset
-      const cx = Math.floor(flake.x);
-      const cy = Math.floor(flake.y);
-      const size = flake.size;
-      // Outer soft glow
-      this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.3);
-      this.foregroundSnowGraphics.fillCircle(cx, cy, size);
-      // Middle layer
-      this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.5);
-      this.foregroundSnowGraphics.fillCircle(cx, cy, size * 0.7);
-      // Inner bright core
-      this.foregroundSnowGraphics.fillStyle(0xffffff, flake.blur * 0.8);
-      this.foregroundSnowGraphics.fillCircle(cx, cy, size * 0.4);
     }
 
     // Update jazzy score display
     this.updateScoreDisplay(state.score);
 
-    // Update debug panel
-    const debugEl = document.getElementById('debug-panel');
-    if (debugEl) {
-      const vx = fromFixed(state.player.vx).toFixed(1);
-      const vy = fromFixed(state.player.vy).toFixed(1);
-      const speed = fromFixed(state.gameSpeed).toFixed(2);
-      const x = fromFixed(state.player.x).toFixed(0);
-      const y = fromFixed(state.player.y).toFixed(0);
-      const grounded = state.player.isGrounded ? 'YES' : 'NO';
-      const jumps = state.player.jumpsRemaining;
-      debugEl.innerHTML = `
-        Speed: ${vx} | Fall: ${vy}<br>
-        Multiplier: ${speed}x<br>
-        Pos: (${x}, ${y})<br>
-        Grounded: ${grounded} | Jumps: ${jumps}
-      `;
+    // Update debug panel (throttled)
+    if (this.debugEl) {
+      this.debugUpdateTimer += 1;
+      if (this.debugUpdateTimer % 12 === 0) {
+        const vx = fromFixed(state.player.vx).toFixed(1);
+        const vy = fromFixed(state.player.vy).toFixed(1);
+        const speed = fromFixed(state.gameSpeed).toFixed(2);
+        const x = fromFixed(state.player.x).toFixed(0);
+        const y = fromFixed(state.player.y).toFixed(0);
+        const grounded = state.player.isGrounded ? 'YES' : 'NO';
+        const jumps = state.player.jumpsRemaining;
+        const camY = this.cameraY;
+        const camOff = cameraOffsetY;
+        const sprX = this.playerSprite.x;
+        const sprY = this.playerSprite.y;
+        const subpixel = (sprX % 1 !== 0 || sprY % 1 !== 0 || camOff % 1 !== 0) ? '<span style="color:red">SUBPIXEL</span>' : '<span style="color:#0f0">CLEAN</span>';
+        const dpr = window.devicePixelRatio;
+        const canvasW = this.sys.game.canvas.width;
+        const canvasH = this.sys.game.canvas.height;
+        this.debugEl.innerHTML = `
+          Speed: ${vx} | Fall: ${vy}<br>
+          Multiplier: ${speed}x<br>
+          Pos: (${x}, ${y})<br>
+          Grounded: ${grounded} | Jumps: ${jumps}<br>
+          Sprite: (${sprX.toFixed(1)}, ${sprY.toFixed(1)}) ${subpixel}<br>
+          CamY: ${camY.toFixed(2)} | Offset: ${camOff}<br>
+          DPR: ${dpr} | Canvas: ${canvasW}x${canvasH}<br>
+          Screen: ${screenW}x${screenH}
+        `;
+      }
     }
   }
 
@@ -2852,133 +3175,62 @@ export class GameScene extends Phaser.Scene {
     this.playSound('death');
     this.fadeOutMusic(1500);
 
+    // Use an HTML overlay so it's completely independent of game camera/coordinates
+    const overlayDiv = document.createElement('div');
+    overlayDiv.id = 'game-over-overlay';
+    overlayDiv.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,0.7);z-index:200;display:flex;flex-direction:column;align-items:center;justify-content:center;';
+
     const finalScore = this.simulation.getScore();
     console.log(`Game over! Score: ${finalScore}, Ticks: ${this.inputs.length}`);
 
-    // Check for new personal bests (client-side check, server will verify)
     const isNewEpochBest = finalScore > this.personalBestThisEpoch;
     const isNewAllTimeBest = finalScore > this.personalBestAllTime;
-    if (isNewEpochBest) {
-      this.personalBestThisEpoch = finalScore;
-    }
-    if (isNewAllTimeBest) {
-      this.personalBestAllTime = finalScore;
-    }
-    // Update the PB display immediately
+    if (isNewEpochBest) this.personalBestThisEpoch = finalScore;
+    if (isNewAllTimeBest) this.personalBestAllTime = finalScore;
     this.updatePBDisplay();
 
-    // DEV MODE flag (must match startGame)
+    let html = `<div style="text-align:center;color:#fff;font-family:'Press Start 2P',monospace;text-shadow:0 2px 8px rgba(0,0,0,0.8);">`;
+    html += `<div style="font-size:36px;margin-bottom:20px;">${isNewEpochBest ? '🎄 NEW EPOCH BEST! 🎄' : 'Game Over!'}</div>`;
+    html += `<div style="font-size:24px;margin-bottom:8px;">Score: ${finalScore}</div>`;
+    html += `<div style="font-size:16px;color:#aaa;">Epoch Best: ${this.personalBestThisEpoch}</div>`;
+    html += `<div id="game-over-status" style="font-size:18px;color:#88ff88;margin-top:20px;">Submitting...</div>`;
+    html += `</div>`;
+    overlayDiv.innerHTML = html;
+    document.body.appendChild(overlayDiv);
+
+    const statusEl = document.getElementById('game-over-status')!;
+
     const DEV_MODE = false;
 
-    // Create dark transparent background overlay
-    const overlay = this.add.rectangle(
-      this.scale.width / 2,
-      this.scale.height / 2,
-      this.scale.width,
-      this.scale.height,
-      0x000000,
-      0.7
-    );
-    overlay.setDepth(200);
-    overlay.setName('gameOverOverlay');
-
-    // Build game over message
-    let message = 'Game Over!';
-    if (isNewEpochBest) {
-      message += '\n\n🎄 NEW EPOCH BEST! 🎄';
-    }
-    message += `\n\nScore: ${finalScore}`;
-    message += `\nEpoch Best: ${this.personalBestThisEpoch}`;
-
-    // Show game over text
-    const gameOverText = this.add.text(
-      this.scale.width / 2,
-      this.scale.height / 2,
-      message,
-      {
-        fontSize: '42px',
-        color: isNewEpochBest ? '#ffdd00' : '#ffffff',
-        align: 'center',
-        fontStyle: 'bold',
-        stroke: '#000000',
-        strokeThickness: 4,
-      }
-    );
-    gameOverText.setOrigin(0.5);
-    gameOverText.setDepth(201);
-    gameOverText.setName('gameOverText');
-
     if (!DEV_MODE) {
-      // Create a separate pulsing "Submitting..." text
-      const submittingText = this.add.text(
-        this.scale.width / 2,
-        this.scale.height / 2 + 100,
-        'Submitting...',
-        {
-          fontSize: '28px',
-          color: '#88ff88',
-          align: 'center',
-          fontStyle: 'bold',
-          stroke: '#000000',
-          strokeThickness: 3,
-        }
-      );
-      submittingText.setOrigin(0.5);
-      submittingText.setDepth(201);
-      submittingText.setName('submittingText');
-
-      // Create pulsing animation (fade in/out)
-      const pulseAnimation = this.tweens.add({
-        targets: submittingText,
-        alpha: { from: 1, to: 0.3 },
-        duration: 600,
-        ease: 'Sine.easeInOut',
-        yoyo: true,
-        repeat: -1,
-      });
-
       try {
-        const pubkey = getConnectedPubkey() || 'test_player';
-        const result = await submitRun(this.runId, pubkey, this.inputs, finalScore);
-
-        // Stop pulsing and remove submitting text
-        pulseAnimation.stop();
-        submittingText.destroy();
+        const pubkey = getConnectedPubkey() || getGuestPubkey();
+        const result = await submitRun(this.runId, pubkey, this.decodeInputs(), finalScore);
 
         if (result.success) {
-          // Check if it was submitted to chain
           if (result.chain_submitted) {
-            gameOverText.setText(
-              message + '\n\nVerified & On-Chain!'
-            );
+            statusEl.textContent = 'Verified & On-Chain!';
           } else if (result.skipped) {
-            gameOverText.setText(
-              message + '\n\nScore recorded'
-            );
+            statusEl.textContent = 'Score recorded';
           } else {
-            gameOverText.setText(
-              message + '\n\nVerified & Submitted!'
-            );
+            statusEl.textContent = 'Verified & Submitted!';
           }
         } else {
-          gameOverText.setText(
-            message + `\n\nVerification failed: ${result.error}`
-          );
+          statusEl.textContent = `Verification failed: ${result.error}`;
+          statusEl.style.color = '#ff8888';
         }
       } catch (err) {
         console.error('Submit error:', err);
-        pulseAnimation.stop();
-        submittingText.destroy();
-        gameOverText.setText(
-          message + '\n\nSubmit failed'
-        );
+        statusEl.textContent = 'Submit failed';
+        statusEl.style.color = '#ff8888';
       }
+    } else {
+      statusEl.textContent = 'Dev mode';
     }
 
     // Return to idle state after delay
     this.time.delayedCall(2000, () => {
-      overlay.destroy();
-      gameOverText.destroy();
+      overlayDiv.remove();
       this.isSubmitting = false;
       this.enterIdleState();
     });
@@ -3093,6 +3345,34 @@ export class GameScene extends Phaser.Scene {
     this.vignetteSprite.setPosition(santaX, santaY);
   }
 
+  private updateCachedText(
+    textObj: Phaser.GameObjects.Text,
+    cacheText: string[],
+    cacheStyle: string[],
+    index: number,
+    text: string,
+    styleKey: string,
+    style: Phaser.Types.GameObjects.Text.TextStyle
+  ): void {
+    if (cacheText[index] !== text) {
+      cacheText[index] = text;
+      textObj.setText(text);
+    }
+    if (cacheStyle[index] !== styleKey) {
+      cacheStyle[index] = styleKey;
+      textObj.setStyle(style);
+    }
+  }
+
+  private decodeInputs(): Input[] {
+    return this.inputs.map((bits) => ({
+      left: (bits & 1) !== 0,
+      right: (bits & 2) !== 0,
+      jump: (bits & 4) !== 0,
+      slide: (bits & 8) !== 0,
+    }));
+  }
+
   // Create/update the cached static sky texture (only regenerated on resize)
   private createSkyTexture(): void {
     const w = this.scale.width;
@@ -3161,6 +3441,443 @@ export class GameScene extends Phaser.Scene {
     g.destroy();
   }
 
+  // Create/update cached mountain textures (only regenerated on resize)
+  private createMountainTextures(): void {
+    const w = this.scale.width;
+    const h = this.scale.height;
+    const isLowQuality = this.qualityLevel === 'low';
+    const isMediumQuality = this.qualityLevel === 'medium';
+
+    const buildLayer = (
+      key: string,
+      wrap: number,
+      baseY: number,
+      peaks: { x: number; h: number }[],
+      color: number,
+      jaggedSize: number,
+      seed: number,
+      lightCount: number,
+      lightAlpha: number
+    ): void => {
+      if (this.textures.exists(key)) {
+        this.textures.remove(key);
+      }
+      const g = this.make.graphics({ x: 0, y: 0 }, false);
+      this.drawJaggedMountain(0, baseY, peaks, color, wrap + 200, jaggedSize, seed, g);
+      this.drawMountainLights(0, baseY, peaks, wrap + 200, lightCount, seed, lightAlpha, g);
+      g.generateTexture(key, wrap + 200, h + 100);
+      g.destroy();
+    };
+
+    const far2BaseY = h * 0.38;
+    const farBaseY = h * 0.4;
+    const midBaseY = h * 0.42;
+    const nearBaseY = h * 0.44;
+    const far2Lights = isLowQuality ? 0 : (isMediumQuality ? 4 : 8);
+    const farLights = isLowQuality ? 0 : (isMediumQuality ? 6 : 12);
+    const midLights = isLowQuality ? 0 : (isMediumQuality ? 10 : 18);
+    const nearLights = isLowQuality ? 0 : (isMediumQuality ? 14 : 25);
+    const midJagged = isLowQuality ? 7 : 5;
+    const nearJagged = isLowQuality ? 8 : 6;
+    buildLayer('mountain-far2', this.far2Wrap, far2BaseY, this.far2Peaks, 0x101218, 3, 111, far2Lights, 0.3);
+    buildLayer('mountain-far', this.farWrap, farBaseY, this.farPeaks, 0x141620, 4, 222, farLights, 0.4);
+    buildLayer('mountain-mid', this.midWrap, midBaseY, this.midPeaks, 0x181a28, midJagged, 333, midLights, 0.5);
+    buildLayer('mountain-near', this.nearWrap, nearBaseY, this.nearPeaks, 0x1c1e30, nearJagged, 444, nearLights, 0.6);
+
+    if (!this.far2MountainSprite) {
+      this.far2MountainSprite = this.add.tileSprite(0, 0, w, h, 'mountain-far2');
+      this.far2MountainSprite.setOrigin(0, 0);
+      this.far2MountainSprite.setDepth(-50);
+    } else {
+      this.far2MountainSprite.setTexture('mountain-far2');
+      this.far2MountainSprite.setSize(w, h);
+    }
+
+    if (!this.farMountainSprite) {
+      this.farMountainSprite = this.add.tileSprite(0, 0, w, h, 'mountain-far');
+      this.farMountainSprite.setOrigin(0, 0);
+      this.farMountainSprite.setDepth(-49);
+    } else {
+      this.farMountainSprite.setTexture('mountain-far');
+      this.farMountainSprite.setSize(w, h);
+    }
+
+    if (!this.midMountainSprite) {
+      this.midMountainSprite = this.add.tileSprite(0, 0, w, h, 'mountain-mid');
+      this.midMountainSprite.setOrigin(0, 0);
+      this.midMountainSprite.setDepth(-48);
+    } else {
+      this.midMountainSprite.setTexture('mountain-mid');
+      this.midMountainSprite.setSize(w, h);
+    }
+
+    if (!this.nearMountainSprite) {
+      this.nearMountainSprite = this.add.tileSprite(0, 0, w, h, 'mountain-near');
+      this.nearMountainSprite.setOrigin(0, 0);
+      this.nearMountainSprite.setDepth(-47);
+    } else {
+      this.nearMountainSprite.setTexture('mountain-near');
+      this.nearMountainSprite.setSize(w, h);
+    }
+  }
+
+  private createBackgroundBuildingsTextures(): void {
+    const w = this.scale.width;
+    const h = this.scale.height;
+    const extraH = 100; // Extra height to account for camera panning down during falls
+    const texH = h + extraH;
+    const isLowQuality = this.qualityLevel === 'low';
+    const isMediumQuality = this.qualityLevel === 'medium';
+
+    const buildLayer = (
+      key: string,
+      spacing: number,
+      baseY: number,
+      bodyColor: number,
+      snowColor: number,
+      windowColors: number[],
+      windowSize: { w: number; h: number },
+      windowStep: { x: number; y: number },
+      windowInset: { x: number; y: number }
+    ): void => {
+      if (this.textures.exists(key)) {
+        this.textures.remove(key);
+      }
+      const layerWidth = spacing * 6;
+      const g = this.make.graphics({ x: 0, y: 0 }, false);
+      for (let i = 0; i < 6; i++) {
+        const baseX = i * spacing;
+        const buildingIndex = i;
+        const buildingHeight = 180 + ((buildingIndex * 41) % 250);
+        const buildingWidth = 140 + ((buildingIndex * 31) % 100);
+        const roofY = baseY - buildingHeight;
+        g.fillStyle(bodyColor);
+        g.fillRect(baseX, roofY, buildingWidth, texH - roofY);
+        g.fillStyle(snowColor);
+        g.fillRect(baseX, roofY - 10, buildingWidth, 10);
+
+        if (!isLowQuality) {
+          const windowStartY = roofY + windowInset.y;
+          const maxRows = Math.ceil(texH / windowStep.y) + 2;
+          const rowStep = isMediumQuality ? 2 : 1;
+          const colStep = isMediumQuality ? 2 : 1;
+          for (let wy = 0; wy < maxRows; wy += rowStep) {
+            const windowY = windowStartY + wy * windowStep.y;
+            if (windowY > texH + 50) break;
+            for (let wx = 0; wx < buildingWidth / windowStep.x; wx += colStep) {
+              const windowX = baseX + windowInset.x + wx * windowStep.x;
+              if (windowX + windowSize.w > baseX + buildingWidth - 10) continue;
+              const colorIdx = (buildingIndex + wx * 3 + wy * 7) % windowColors.length;
+              g.fillStyle(windowColors[colorIdx]);
+              g.fillRect(windowX, windowY, windowSize.w, windowSize.h);
+            }
+          }
+        }
+      }
+      g.generateTexture(key, layerWidth, texH);
+      g.destroy();
+    };
+
+    const midBaseY = h * 0.5;
+    const nearBaseY = h * 0.55;
+    const midSpacing = this.midSpacingCurrent;
+    const nearSpacing = this.nearSpacingCurrent;
+    buildLayer(
+      'bg-buildings-mid',
+      midSpacing,
+      midBaseY,
+      0x12121a,
+      0xf0f0f8,
+      this.bgNeonColors,
+      { w: 12, h: 16 },
+      { x: 35, y: 40 },
+      { x: 10, y: 20 }
+    );
+    buildLayer(
+      'bg-buildings-near',
+      nearSpacing,
+      nearBaseY,
+      0x161620,
+      0xf8f8ff,
+      this.nearNeonColors,
+      { w: 14, h: 20 },
+      { x: 30, y: 35 },
+      { x: 15, y: 15 }
+    );
+
+    if (!this.midBuildingsSprite) {
+      this.midBuildingsSprite = this.add.tileSprite(0, 0, w, h, 'bg-buildings-mid');
+      this.midBuildingsSprite.setOrigin(0, 0);
+      this.midBuildingsSprite.setDepth(-20);
+    } else {
+      this.midBuildingsSprite.setTexture('bg-buildings-mid');
+      this.midBuildingsSprite.setSize(w, h);
+    }
+
+    if (!this.nearBuildingsSprite) {
+      this.nearBuildingsSprite = this.add.tileSprite(0, 0, w, h, 'bg-buildings-near');
+      this.nearBuildingsSprite.setOrigin(0, 0);
+      this.nearBuildingsSprite.setDepth(-10);
+    } else {
+      this.nearBuildingsSprite.setTexture('bg-buildings-near');
+      this.nearBuildingsSprite.setSize(w, h);
+    }
+  }
+
+  private createBillboardFrameTexture(): void {
+    if (this.textures.exists(this.billboardFrameTextureKey)) {
+      return;
+    }
+    const g = this.make.graphics({ x: 0, y: 0 }, false);
+    const billboardWidth = 480;
+    const billboardHeight = Math.round(billboardWidth * 9 / 16);
+    const billboardTop = 0;
+    const billboardX = 20;
+
+    // Billboard backing + frame (no banner image)
+    g.fillStyle(0x0a0a0a);
+    g.fillRect(billboardX - 12, billboardTop + 31, billboardWidth + 24, billboardHeight + 24);
+    g.fillStyle(0x444444);
+    g.fillRect(billboardX - 8, billboardTop + 35, billboardWidth + 16, billboardHeight + 16);
+    g.fillStyle(0x666666);
+    g.fillRect(billboardX - 8, billboardTop + 35, billboardWidth + 16, 4);
+    g.fillRect(billboardX - 8, billboardTop + 35, 4, billboardHeight + 16);
+    g.fillStyle(0x2a2a2a);
+    g.fillRect(billboardX - 8, billboardTop + 35 + billboardHeight + 12, billboardWidth + 16, 4);
+    g.fillRect(billboardX + billboardWidth + 4, billboardTop + 35, 4, billboardHeight + 16);
+    g.fillStyle(0x555555);
+    g.fillRect(billboardX - 4, billboardTop + 39, billboardWidth + 8, billboardHeight + 8);
+    g.fillStyle(0x222222);
+    g.fillRect(billboardX, billboardTop + 43, billboardWidth, billboardHeight);
+
+    g.generateTexture(this.billboardFrameTextureKey, billboardWidth + 40, billboardHeight + 80);
+    g.destroy();
+  }
+
+  private getBillboardStructureTextureKey(billboardWidth: number, height: number): string {
+    const widthKey = Math.round(billboardWidth);
+    const heightKey = Math.round(height);
+    return `billboard-structure-${widthKey}-${heightKey}-${this.qualityLevel}`;
+  }
+
+  private createBillboardStructureTexture(billboardWidth: number, height: number, textureKey: string): void {
+    if (this.textures.exists(textureKey)) {
+      return;
+    }
+
+    const g = this.make.graphics({ x: 0, y: 0 }, false);
+    const isLowQuality = this.qualityLevel === 'low';
+    const isMediumQuality = this.qualityLevel === 'medium';
+
+    const billboardHeight = Math.round(billboardWidth * 9 / 16);
+    const billboardTop = 0;
+    const billboardBottom = billboardHeight + 40;
+    const billboardX = 20;
+    const structureWidth = billboardWidth + 40;
+    const structureHeight = Math.round(billboardBottom + height + 40);
+
+    const poleWidth = 40;
+    const poleSpacing = billboardWidth * 0.3;
+    const leftPoleX = billboardX + poleSpacing - poleWidth / 2;
+    const rightPoleX = billboardX + billboardWidth - poleSpacing - poleWidth / 2;
+
+    // Support poles
+    g.fillStyle(0x444444);
+    g.fillRect(leftPoleX, billboardBottom, poleWidth, height);
+    g.fillStyle(0x666666);
+    g.fillRect(leftPoleX, billboardBottom, 6, height);
+    g.fillStyle(0x333333);
+    g.fillRect(leftPoleX + poleWidth - 6, billboardBottom, 6, height);
+    g.fillStyle(0x444444);
+    g.fillRect(rightPoleX, billboardBottom, poleWidth, height);
+    g.fillStyle(0x666666);
+    g.fillRect(rightPoleX, billboardBottom, 6, height);
+    g.fillStyle(0x333333);
+    g.fillRect(rightPoleX + poleWidth - 6, billboardBottom, 6, height);
+
+    if (!isLowQuality) {
+      const rivetStep = isMediumQuality ? 120 : 80;
+      g.fillStyle(0x555555);
+      for (let ry = billboardBottom + 40; ry < billboardBottom + height - 40; ry += rivetStep) {
+        g.fillRect(leftPoleX + 8, ry, 6, 6);
+        g.fillRect(leftPoleX + poleWidth - 14, ry, 6, 6);
+        g.fillRect(rightPoleX + 8, ry, 6, 6);
+        g.fillRect(rightPoleX + poleWidth - 14, ry, 6, 6);
+      }
+    }
+
+    // Cross braces
+    if (!isLowQuality) {
+      g.fillStyle(0x3a3a3a);
+      g.fillRect(billboardX + poleSpacing, billboardBottom + 80, billboardWidth - poleSpacing * 2, 12);
+      g.fillStyle(0x4a4a4a);
+      g.fillRect(billboardX + poleSpacing, billboardBottom + 80, billboardWidth - poleSpacing * 2, 3);
+      if (!isMediumQuality) {
+        g.fillStyle(0x3a3a3a);
+        g.fillRect(billboardX + poleSpacing, billboardBottom + 200, billboardWidth - poleSpacing * 2, 12);
+        g.fillStyle(0x4a4a4a);
+        g.fillRect(billboardX + poleSpacing, billboardBottom + 200, billboardWidth - poleSpacing * 2, 3);
+      }
+    }
+
+    // Spotlights
+    const numLights = isLowQuality ? 2 : (isMediumQuality ? 3 : 4);
+    const lightSpacing = billboardWidth / (numLights + 1);
+    const beamSteps = isLowQuality ? 4 : (isMediumQuality ? 6 : 8);
+    for (let i = 1; i <= numLights; i++) {
+      const lightX = billboardX + i * lightSpacing;
+      const lightY = billboardTop + 43 + billboardHeight + 15;
+      g.fillStyle(0x333333);
+      g.fillRect(lightX - 10, lightY, 20, 12);
+      g.fillStyle(0x444444);
+      g.fillRect(lightX - 10, lightY, 20, 3);
+      g.fillStyle(0xffdd88);
+      g.fillRect(lightX - 6, lightY - 4, 12, 6);
+      g.fillStyle(0xffffcc);
+      g.fillRect(lightX - 3, lightY - 3, 6, 4);
+
+      for (let beam = 0; beam < beamSteps; beam++) {
+        const beamY = lightY - 10 - beam * 15;
+        const beamWidth = 10 + beam * 8;
+        g.fillStyle(0xffeeaa, 0.08 - beam * 0.008);
+        g.fillRect(lightX - beamWidth / 2, beamY, beamWidth, 15);
+      }
+    }
+
+    // Top walkway
+    const topWalkwayY = billboardTop + 30;
+    g.fillStyle(0x4a3321);
+    g.fillRect(billboardX - 20, topWalkwayY, billboardWidth + 40, 12);
+    if (!isLowQuality) {
+      const plankStep = isMediumQuality ? 45 : 30;
+      for (let plankX = billboardX - 20; plankX < billboardX + billboardWidth + 20; plankX += plankStep) {
+        g.fillStyle(0x5a4331);
+        g.fillRect(plankX, topWalkwayY, 28, 3);
+        g.fillStyle(0x3a2311);
+        g.fillRect(plankX + 28, topWalkwayY, 2, 12);
+      }
+    }
+    g.fillStyle(0x6a5341);
+    g.fillRect(billboardX - 20, topWalkwayY, billboardWidth + 40, 2);
+
+    if (!isLowQuality) {
+      g.fillStyle(0x666666);
+      g.fillRect(billboardX - 20, topWalkwayY - 25, 6, 25);
+      g.fillStyle(0x888888);
+      g.fillRect(billboardX - 20, topWalkwayY - 25, 2, 25);
+      g.fillStyle(0x666666);
+      g.fillRect(billboardX + billboardWidth + 14, topWalkwayY - 25, 6, 25);
+      g.fillStyle(0x888888);
+      g.fillRect(billboardX + billboardWidth + 14, topWalkwayY - 25, 2, 25);
+      g.fillStyle(0x666666);
+      g.fillRect(billboardX - 20, topWalkwayY - 25, billboardWidth + 40, 6);
+      g.fillStyle(0x888888);
+      g.fillRect(billboardX - 20, topWalkwayY - 25, billboardWidth + 40, 2);
+    }
+
+    // Bottom walkway
+    g.fillStyle(0x4a3321);
+    g.fillRect(billboardX - 20, billboardBottom, billboardWidth + 40, 15);
+    if (!isLowQuality) {
+      const plankStep = isMediumQuality ? 45 : 30;
+      for (let plankX = billboardX - 20; plankX < billboardX + billboardWidth + 20; plankX += plankStep) {
+        g.fillStyle(0x5a4331);
+        g.fillRect(plankX, billboardBottom, 28, 3);
+        g.fillStyle(0x3a2311);
+        g.fillRect(plankX + 28, billboardBottom, 2, 15);
+      }
+    }
+    g.fillStyle(0x6a5341);
+    g.fillRect(billboardX - 20, billboardBottom, billboardWidth + 40, 2);
+
+    if (!isLowQuality) {
+      g.fillStyle(0x440000);
+      g.fillRect(billboardX - 10, billboardTop + 37, 12, 12);
+      g.fillStyle(0xff4444);
+      g.fillRect(billboardX - 8, billboardTop + 39, 8, 8);
+      g.fillStyle(0xff8888);
+      g.fillRect(billboardX - 6, billboardTop + 41, 4, 4);
+
+      g.fillStyle(0x440000);
+      g.fillRect(billboardX + billboardWidth - 2, billboardTop + 37, 12, 12);
+      g.fillStyle(0xff4444);
+      g.fillRect(billboardX + billboardWidth, billboardTop + 39, 8, 8);
+      g.fillStyle(0xff8888);
+      g.fillRect(billboardX + billboardWidth + 2, billboardTop + 41, 4, 4);
+    }
+
+    g.generateTexture(textureKey, structureWidth, structureHeight);
+    g.destroy();
+    this.billboardStructureTextureKeys.add(textureKey);
+  }
+
+  private createTrainTexture(): void {
+    if (this.textures.exists(this.trainTextureKey)) {
+      return;
+    }
+    const g = this.make.graphics({ x: 0, y: 0 }, false);
+    const carHeight = 100;
+    const carLength = 220;
+    const trainTop = 0;
+
+    // Train car body (cached, mid-detail)
+    g.fillStyle(0x8b2500);
+    g.fillRect(0, trainTop + 8, carLength, carHeight - 18);
+    g.fillStyle(0xab4520);
+    g.fillRect(0, trainTop + 8, 4, carHeight - 18);
+    g.fillStyle(0x5b1500);
+    g.fillRect(carLength - 4, trainTop + 8, 4, carHeight - 18);
+    g.fillStyle(0x4b1000);
+    g.fillRect(0, trainTop + carHeight - 14, carLength, 4);
+
+    // Roof
+    g.fillStyle(0x5a1a00);
+    g.fillRect(0, trainTop, carLength, 8);
+    g.fillStyle(0x7a3a20);
+    g.fillRect(0, trainTop, carLength, 2);
+    g.fillStyle(0x3a0a00);
+    g.fillRect(0, trainTop + 6, carLength, 2);
+
+    // Windows (simplified)
+    g.fillStyle(0x222222);
+    g.fillRect(18, trainTop + 21, 39, 29);
+    g.fillRect(carLength - 57, trainTop + 21, 39, 29);
+    g.fillStyle(0x333344);
+    g.fillRect(20, trainTop + 23, 35, 25);
+    g.fillRect(carLength - 55, trainTop + 23, 35, 25);
+    g.fillStyle(0x555566);
+    g.fillRect(20, trainTop + 23, 35, 3);
+    g.fillRect(carLength - 55, trainTop + 23, 35, 3);
+
+    // Door hint
+    g.fillStyle(0x4a1000);
+    g.fillRect(carLength / 2 - 32, trainTop + 11, 64, 67);
+    g.fillStyle(0x6b1a00);
+    g.fillRect(carLength / 2 - 30, trainTop + 13, 60, 65);
+    g.fillStyle(0x5a1000);
+    g.fillRect(carLength / 2 - 25, trainTop + 18, 50, 55);
+    g.fillStyle(0x888888);
+    g.fillRect(carLength / 2 + 15, trainTop + 43, 6, 12);
+
+    // Wheels (simplified)
+    g.fillStyle(0x2a2a2a);
+    g.fillRect(15, trainTop + carHeight - 17, 50, 14);
+    g.fillRect(carLength - 65, trainTop + carHeight - 17, 50, 14);
+    g.fillStyle(0x111111);
+    g.fillCircle(30, trainTop + carHeight - 5, 12);
+    g.fillCircle(50, trainTop + carHeight - 5, 12);
+    g.fillCircle(carLength - 50, trainTop + carHeight - 5, 12);
+    g.fillCircle(carLength - 30, trainTop + carHeight - 5, 12);
+    g.fillStyle(0x333333);
+    g.fillCircle(30, trainTop + carHeight - 5, 9);
+    g.fillCircle(50, trainTop + carHeight - 5, 9);
+    g.fillCircle(carLength - 50, trainTop + carHeight - 5, 9);
+    g.fillCircle(carLength - 30, trainTop + carHeight - 5, 9);
+
+    g.generateTexture(this.trainTextureKey, carLength, carHeight);
+    g.destroy();
+  }
+
   // Seeded random for deterministic pseudo-random values
   private seededRandom(seed: number, i: number, multiplier: number = 127.1): number {
     const x = Math.sin(seed + i * multiplier) * 43758.5453;
@@ -3175,11 +3892,13 @@ export class GameScene extends Phaser.Scene {
     color: number,
     width: number,
     jaggedSize: number,
-    seed: number
+    seed: number,
+    graphics?: Phaser.GameObjects.Graphics
   ): void {
-    this.backgroundGraphics.fillStyle(color);
-    this.backgroundGraphics.beginPath();
-    this.backgroundGraphics.moveTo(originX - 50, baseY);
+    const target = graphics ?? this.backgroundGraphics;
+    target.fillStyle(color);
+    target.beginPath();
+    target.moveTo(originX - 50, baseY);
 
     let pointIndex = 0;
     for (let x = 0; x <= width; x += jaggedSize * 0.6) {
@@ -3196,20 +3915,20 @@ export class GameScene extends Phaser.Scene {
       const jagDir = this.seededRandom(seed, pointIndex + 1000) > 0.5 ? 1 : -1;
       const finalY = baseY - h * baseY * 0.5 - jag * jagDir * 0.5;
 
-      this.backgroundGraphics.lineTo(originX + x, finalY);
+      target.lineTo(originX + x, finalY);
 
       if (this.seededRandom(seed, pointIndex + 500) > 0.3) {
         const spikeH = jaggedSize * (0.5 + this.seededRandom(seed, pointIndex + 2000) * 0.8);
-        this.backgroundGraphics.lineTo(originX + x + jaggedSize * 0.3, finalY - spikeH);
-        this.backgroundGraphics.lineTo(originX + x + jaggedSize * 0.6, finalY + jaggedSize * 0.2);
+        target.lineTo(originX + x + jaggedSize * 0.3, finalY - spikeH);
+        target.lineTo(originX + x + jaggedSize * 0.6, finalY + jaggedSize * 0.2);
       }
 
       pointIndex++;
     }
 
-    this.backgroundGraphics.lineTo(originX + width + 50, baseY);
-    this.backgroundGraphics.closePath();
-    this.backgroundGraphics.fillPath();
+    target.lineTo(originX + width + 50, baseY);
+    target.closePath();
+    target.fillPath();
   }
 
   // Draw lights scattered on a mountain
@@ -3220,8 +3939,10 @@ export class GameScene extends Phaser.Scene {
     width: number,
     lightCount: number,
     seed: number,
-    alpha: number
+    alpha: number,
+    graphics?: Phaser.GameObjects.Graphics
   ): void {
+    const target = graphics ?? this.backgroundGraphics;
     for (let i = 0; i < lightCount; i++) {
       const lx = originX + this.seededRandom(seed, i, 73.7) * width;
       const relX = (lx - originX) / width;
@@ -3240,10 +3961,10 @@ export class GameScene extends Phaser.Scene {
 
       if (ly < baseY - 10) {
         const lightColor = this.seededRandom(seed, i + 200, 73.7) > 0.6 ? 0xffaa44 : 0xffdd88;
-        this.backgroundGraphics.fillStyle(lightColor, alpha * 0.3);
-        this.backgroundGraphics.fillRect(lx - 2, ly - 2, 5, 5);
-        this.backgroundGraphics.fillStyle(lightColor, alpha);
-        this.backgroundGraphics.fillRect(lx, ly, 2, 2);
+        target.fillStyle(lightColor, alpha * 0.3);
+        target.fillRect(lx - 2, ly - 2, 5, 5);
+        target.fillStyle(lightColor, alpha);
+        target.fillRect(lx, ly, 2, 2);
       }
     }
   }
@@ -3251,12 +3972,15 @@ export class GameScene extends Phaser.Scene {
   // Draw neon radio tower at given X position
   private drawRadioTower(towerX: number, towerBaseY: number, towerHeight: number): void {
     const towerTopY = towerBaseY - towerHeight;
+    const screenH = this.scale.height;
+    const shaftBottom = screenH + 100; // Extend well past screen bottom
+    const shaftHeight = shaftBottom - (towerTopY + 20);
 
     // Main shaft (rect + inner neon)
     this.backgroundGraphics.fillStyle(0x222436);
-    this.backgroundGraphics.fillRect(towerX - 7, towerTopY + 20, 14, towerHeight - 10);
+    this.backgroundGraphics.fillRect(towerX - 7, towerTopY + 20, 14, shaftHeight);
     this.backgroundGraphics.fillStyle(0xff6bb5, 0.85);
-    this.backgroundGraphics.fillRect(towerX - 3, towerTopY + 30, 6, towerHeight - 30);
+    this.backgroundGraphics.fillRect(towerX - 3, towerTopY + 30, 6, shaftBottom - (towerTopY + 30));
     this.backgroundGraphics.fillStyle(0x66ccff, 0.7);
     this.backgroundGraphics.fillRect(towerX - 2, towerTopY + 40, 4, towerHeight * 0.6);
 
@@ -3496,8 +4220,77 @@ export class GameScene extends Phaser.Scene {
     this.drawIcicles(frontStartX, py + totalRoofHeight, frontWidth, worldX);
   }
 
+  private drawSimpleBuilding(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number }): void {
+    const roofHeight = 20;
+    const screenH = this.scale.height;
+    const wallTop = Math.max(py + roofHeight, -100);
+    const wallBottom = Math.min(py + height, screenH + 100);
+    if (wallBottom <= wallTop) return;
+
+    this.platformGraphics.fillStyle(colors.body);
+    this.platformGraphics.fillRect(px, wallTop, pw, wallBottom - wallTop);
+    this.platformGraphics.fillStyle(colors.roof);
+    this.platformGraphics.fillRect(px, py, pw, roofHeight);
+    this.platformGraphics.fillStyle(colors.shadow);
+    this.platformGraphics.fillRect(px, wallTop, 6, wallBottom - wallTop);
+    this.platformGraphics.fillStyle(colors.highlight);
+    this.platformGraphics.fillRect(px + pw - 3, wallTop, 3, wallBottom - wallTop);
+  }
+
+  private getBuildingTextureKey(type: string, width: number, colorIndex: number, seed: number, extra: string = ''): string {
+    return `bldg-${type}-${width}-${colorIndex}-${seed}-${this.qualityLevel}${extra ? `-${extra}` : ''}`;
+  }
+
+  private getOrCreateBuildingSprite(
+    worldX: number,
+    buildingType: 'standard' | 'hotel' | 'clocktower',
+    width: number,
+    colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number; edge?: number },
+    colorIndex: number,
+    hotelIndex: number | null
+  ): Phaser.GameObjects.Image {
+    const cached = this.buildingSprites.get(worldX);
+    if (cached) {
+      return cached;
+    }
+
+    const seed = Math.floor(worldX / 500) * 500;
+    const extra = buildingType === 'hotel' && hotelIndex !== null ? `hotel${hotelIndex}` : '';
+    const key = this.getBuildingTextureKey(buildingType, Math.floor(width), colorIndex, seed, extra);
+
+    if (!this.textures.exists(key)) {
+      const textureWidth = Math.max(1, Math.floor(width));
+      const textureHeight = Math.min(1400, this.scale.height + 400);
+      const g = this.make.graphics({ x: 0, y: 0 }, false);
+      const topY = 0;
+      const maxHeight = textureHeight + 200;
+      const previous = this.platformGraphics;
+      this.platformGraphics = g;
+      if (buildingType === 'clocktower') {
+        this.drawClockTower(0, topY, textureWidth, maxHeight, colors, seed);
+      } else if (buildingType === 'hotel') {
+        const hotelIndexSafe = hotelIndex ?? 0;
+        this.drawHotelBase(0, topY, textureWidth, maxHeight, colors, hotelIndexSafe, seed);
+      } else {
+        this.drawStandardBuilding(0, topY, textureWidth, maxHeight, colors, seed);
+      }
+      this.platformGraphics = previous;
+      g.generateTexture(key, textureWidth, textureHeight);
+      g.destroy();
+    }
+
+    const sprite = this.add.image(0, 0, key);
+    sprite.setOrigin(0, 0);
+    sprite.setDepth(9);
+    this.buildingSprites.set(worldX, sprite);
+    return sprite;
+  }
+
   // Draw icicles hanging from a ledge
   private drawIcicles(px: number, py: number, pw: number, worldX: number = 0): void {
+    if (this.qualityLevel === 'low') {
+      return;
+    }
     const seed = Math.abs(Math.floor(worldX * 0.1)) % 1000;
     const icicleSpacing = 18;
     const numIcicles = Math.floor(pw / icicleSpacing);
@@ -3729,9 +4522,25 @@ export class GameScene extends Phaser.Scene {
 
   // Draw pixel art brick wall pattern
   private drawBrickWall(px: number, py: number, pw: number, height: number, colors: { body: number; shadow: number; highlight: number; brick: number; mortar: number }, worldX: number = 0): void {
-    const brickWidth = 24;
-    const brickHeight = 12;
-    const mortarSize = 2;
+    if (this.qualityLevel === 'low') {
+      const screenH = this.scale.height;
+      const wallTop = Math.max(py, -100);
+      const wallBottom = Math.min(py + height, screenH + 100);
+      if (wallBottom > wallTop) {
+        this.platformGraphics.fillStyle(colors.body);
+        this.platformGraphics.fillRect(px, wallTop, pw, wallBottom - wallTop);
+        this.platformGraphics.fillStyle(colors.shadow);
+        this.platformGraphics.fillRect(px, wallTop, 8, wallBottom - wallTop);
+        this.platformGraphics.fillStyle(colors.highlight);
+        this.platformGraphics.fillRect(px + pw - 4, wallTop, 4, wallBottom - wallTop);
+      }
+      return;
+    }
+
+    const isMediumQuality = this.qualityLevel === 'medium';
+    const brickWidth = isMediumQuality ? 32 : 24;
+    const brickHeight = isMediumQuality ? 16 : 12;
+    const mortarSize = isMediumQuality ? 3 : 2;
     const brickSpan = brickWidth + mortarSize;
     const brickRowSpan = brickHeight + mortarSize;
     const screenH = this.scale.height;
@@ -3817,6 +4626,46 @@ export class GameScene extends Phaser.Scene {
 
   // Draw pixel art style windows
   private drawPixelWindows(px: number, py: number, pw: number, height: number, colors: { body: number; shadow: number; highlight: number; brick: number; mortar: number }, worldX: number = 0): void {
+    if (this.qualityLevel !== 'high') {
+      const lowQuality = this.qualityLevel === 'low';
+      const windowWidth = lowQuality ? 48 : 56;
+      const windowHeight = lowQuality ? 64 : 72;
+      const windowSpacingX = lowQuality ? 140 : 110;
+      const windowSpacingY = lowQuality ? 140 : 110;
+      const windowMargin = 20;
+      const screenH = this.scale.height;
+
+      const windowsPerRow = Math.floor((pw - windowMargin * 2) / windowSpacingX);
+      if (windowsPerRow <= 0) return;
+
+      const totalWindowsWidth = windowsPerRow * windowSpacingX - (windowSpacingX - windowWidth);
+      const windowStartX = px + (pw - totalWindowsWidth) / 2;
+      const firstWindowY = py + 15;
+      const startRow = Math.max(0, Math.floor((-100 - firstWindowY) / windowSpacingY));
+      const endRow = Math.min(
+        Math.floor((height - 20) / windowSpacingY),
+        Math.ceil((screenH + 100 - firstWindowY) / windowSpacingY)
+      );
+
+      for (let row = startRow; row < endRow; row++) {
+        for (let col = 0; col < windowsPerRow; col++) {
+          const wx = windowStartX + col * windowSpacingX;
+          const wy = firstWindowY + row * windowSpacingY;
+          this.platformGraphics.fillStyle(0x1a1a20);
+          this.platformGraphics.fillRect(wx - 3, wy - 3, windowWidth + 6, windowHeight + 6);
+
+          const seed = Math.abs(Math.floor(worldX + col * 17 + row * 31)) % 10;
+          if (seed < 3) {
+            this.platformGraphics.fillStyle(0x1a1a25);
+          } else {
+            this.platformGraphics.fillStyle(0x8b5a30);
+          }
+          this.platformGraphics.fillRect(wx, wy, windowWidth, windowHeight);
+        }
+      }
+      return;
+    }
+
     const windowWidth = 64;
     const windowHeight = 80;
     const windowSpacingX = 95;
@@ -4083,16 +4932,26 @@ export class GameScene extends Phaser.Scene {
   }
 
   // Draw organic snow - subtle layer with gentle drips going down
-  private drawOrganicSnow(px: number, py: number, pw: number, worldX: number = 0): void {
+  private drawOrganicSnow(px: number, py: number, pw: number, worldX: number = 0, target?: Phaser.GameObjects.Graphics): void {
+    const g = target ?? this.platformGraphics;
+    if (this.qualityLevel === 'low') {
+      // Simple snow cap for low quality
+      g.fillStyle(0xffffff);
+      g.fillRect(px, py - 6, pw, 8);
+      g.fillStyle(0xe0e8f0);
+      g.fillRect(px, py + 1, pw, 2);
+      return;
+    }
+
     // Use worldX for deterministic but varied snow patterns
     const seed = Math.abs(Math.floor(worldX * 0.1)) % 1000;
 
     // Base snow layer on top - consistent thin layer
-    this.platformGraphics.fillStyle(0xffffff);
-    this.platformGraphics.fillRect(px, py - 6, pw, 8);
+    g.fillStyle(0xffffff);
+    g.fillRect(px, py - 6, pw, 8);
 
     // Gentle undulating edge that dips DOWN (not up)
-    const segmentWidth = 12;
+    const segmentWidth = this.qualityLevel === 'medium' ? 18 : 12;
     const numSegments = Math.ceil(pw / segmentWidth);
 
     for (let i = 0; i < numSegments; i++) {
@@ -4103,46 +4962,48 @@ export class GameScene extends Phaser.Scene {
       if (segSeed < 25) {
         // Small drip - snow that has slightly melted down
         const dripLength = 4 + (segSeed % 8);
-        this.platformGraphics.fillStyle(0xffffff);
-        this.platformGraphics.fillRect(segX + 4, py + 2, 4, dripLength);
+        g.fillStyle(0xffffff);
+        g.fillRect(segX + 4, py + 2, 4, dripLength);
       } else if (segSeed < 35) {
         // Medium drip
         const dripLength = 8 + (segSeed % 10);
-        this.platformGraphics.fillStyle(0xffffff);
-        this.platformGraphics.fillRect(segX + 3, py + 2, 5, dripLength);
+        g.fillStyle(0xffffff);
+        g.fillRect(segX + 3, py + 2, 5, dripLength);
         // Rounded end
-        this.platformGraphics.fillRect(segX + 4, py + 2 + dripLength, 3, 2);
+        g.fillRect(segX + 4, py + 2 + dripLength, 3, 2);
       } else if (segSeed < 40) {
         // Longer drip
         const dripLength = 14 + (segSeed % 12);
-        this.platformGraphics.fillStyle(0xffffff);
-        this.platformGraphics.fillRect(segX + 3, py + 2, 4, dripLength);
+        g.fillStyle(0xffffff);
+        g.fillRect(segX + 3, py + 2, 4, dripLength);
         // Subtle shadow on drip
-        this.platformGraphics.fillStyle(0xe8f0f8);
-        this.platformGraphics.fillRect(segX + 6, py + 4, 2, dripLength - 4);
+        g.fillStyle(0xe8f0f8);
+        g.fillRect(segX + 6, py + 4, 2, dripLength - 4);
         // Rounded end
-        this.platformGraphics.fillStyle(0xffffff);
-        this.platformGraphics.fillRect(segX + 4, py + 2 + dripLength, 2, 2);
+        g.fillStyle(0xffffff);
+        g.fillRect(segX + 4, py + 2 + dripLength, 2, 2);
       }
     }
 
     // Subtle shadow along the bottom edge of the base snow layer
-    this.platformGraphics.fillStyle(0xe0e8f0);
-    this.platformGraphics.fillRect(px, py + 1, pw, 2);
+    g.fillStyle(0xe0e8f0);
+    g.fillRect(px, py + 1, pw, 2);
 
     // Occasional small icicles (sparse)
-    for (let i = 0; i < numSegments; i++) {
-      const icicleSeed = (seed + i * 31) % 100;
-      if (icicleSeed < 8) {
-        const icicleX = px + i * segmentWidth + 5;
-        const icicleLen = 6 + (icicleSeed % 8);
-        // Icicle
-        this.platformGraphics.fillStyle(0xd0e8f8);
-        this.platformGraphics.fillRect(icicleX, py + 2, 2, icicleLen);
-        this.platformGraphics.fillRect(icicleX, py + 2 + icicleLen, 1, 2);
-        // Icicle highlight
-        this.platformGraphics.fillStyle(0xe8f4ff);
-        this.platformGraphics.fillRect(icicleX, py + 2, 1, icicleLen - 2);
+    if (this.qualityLevel === 'high') {
+      for (let i = 0; i < numSegments; i++) {
+        const icicleSeed = (seed + i * 31) % 100;
+        if (icicleSeed < 8) {
+          const icicleX = px + i * segmentWidth + 5;
+          const icicleLen = 6 + (icicleSeed % 8);
+          // Icicle
+          g.fillStyle(0xd0e8f8);
+          g.fillRect(icicleX, py + 2, 2, icicleLen);
+          g.fillRect(icicleX, py + 2 + icicleLen, 1, 2);
+          // Icicle highlight
+          g.fillStyle(0xe8f4ff);
+          g.fillRect(icicleX, py + 2, 1, icicleLen - 2);
+        }
       }
     }
   }
@@ -4310,7 +5171,7 @@ export class GameScene extends Phaser.Scene {
     this.drawPixelWindows(frontStartX, clockBottom, frontWidth, height - (clockBottom - py - roofHeight), colors, worldX);
   }
 
-  private drawHotel(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, hotelIndex: number, textIndex: number, worldX: number = 0): void {
+  private drawHotelBase(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, hotelIndex: number, worldX: number = 0): void {
     const sideWidth = 45;
     const frontStartX = px + sideWidth;
     const frontWidth = pw - sideWidth;
@@ -4404,11 +5265,23 @@ export class GameScene extends Phaser.Scene {
     // Draw icicles from roof edge (drawn after sign so they appear in front)
     this.drawIcicles(frontStartX, py + roofHeight, frontWidth, worldX);
 
-    // Hotel sign text
+    // Windows - start below the sign (centered in front face)
+    this.drawPixelWindows(frontStartX, py + roofHeight + signHeight + 10, frontWidth, height - signHeight - 10, colors, worldX);
+  }
+
+  private drawHotelSignText(px: number, py: number, pw: number, hotelIndex: number, textIndex: number): void {
+    const sideWidth = 45;
+    const frontStartX = px + sideWidth;
+    const frontWidth = pw - sideWidth;
+    const roofHeight = 44;
+    const signWidth = Math.min(frontWidth - 20, frontWidth * 0.95);
+    const signX = Math.round(frontStartX + (frontWidth - signWidth) / 2);
+    const signHeight = 80;
+    const signY = Math.round(py + roofHeight + 5);
+
     const hotelName = this.hotelNames[hotelIndex % this.hotelNames.length];
     const fontStyle = this.hotelFonts[hotelIndex % this.hotelFonts.length];
 
-    // Get or create text object
     while (this.hotelSignTexts.length <= textIndex) {
       const newText = this.add.text(0, 0, '', {
         fontSize: '32px',
@@ -4420,21 +5293,24 @@ export class GameScene extends Phaser.Scene {
     }
 
     const signText = this.hotelSignTexts[textIndex];
-    signText.setText(hotelName);
-    signText.setStyle({
+    const style = {
       fontFamily: fontStyle.family,
       fontStyle: fontStyle.style,
       fontSize: '32px',
       color: '#ffeecc',
       stroke: '#2a1a10',
       strokeThickness: 4,
-    });
+    };
+    const styleKey = `${fontStyle.family}|${fontStyle.style}`;
+    this.updateCachedText(signText, this.hotelSignTextCache, this.hotelSignStyleCache, textIndex, hotelName, styleKey, style);
     signText.setPosition(Math.round(signX + signWidth / 2), Math.round(signY + signHeight / 2));
     signText.setOrigin(0.5, 0.5);
     signText.setVisible(true);
+  }
 
-    // Windows - start below the sign (centered in front face)
-    this.drawPixelWindows(frontStartX, py + roofHeight + signHeight + 10, frontWidth, height - signHeight - 10, colors, worldX);
+  private drawHotel(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, hotelIndex: number, textIndex: number, worldX: number = 0): void {
+    this.drawHotelBase(px, py, pw, height, colors, hotelIndex, worldX);
+    this.drawHotelSignText(px, py, pw, hotelIndex, textIndex);
   }
 
   private drawBillboard(px: number, py: number, pw: number, height: number, colors: { roof: number; body: number; shadow: number; highlight: number; brick: number; mortar: number }, bannerIndex: number, spriteIndex: number, worldX: number = 0): void {
@@ -4443,6 +5319,8 @@ export class GameScene extends Phaser.Scene {
     const billboardWidth = Math.max(pw, 400); // Minimum 400px wide
     const billboardHeight = Math.round(billboardWidth * 9 / 16); // 16:9 aspect ratio
     const billboardX = px + (pw - billboardWidth) / 2; // Center billboard over platform
+    const isLowQuality = this.qualityLevel === 'low';
+    const isMediumQuality = this.qualityLevel === 'medium';
 
     // Billboard sits above the bottom platform, with walkable top
     const billboardBottom = py; // Bottom platform is at py
@@ -4462,9 +5340,12 @@ export class GameScene extends Phaser.Scene {
     this.platformGraphics.fillRect(leftPoleX + poleWidth - 6, billboardBottom, 6, height);
     // Rivets on left pole
     this.platformGraphics.fillStyle(0x555555);
-    for (let ry = billboardBottom + 40; ry < billboardBottom + height - 40; ry += 80) {
-      this.platformGraphics.fillRect(leftPoleX + 8, ry, 6, 6);
-      this.platformGraphics.fillRect(leftPoleX + poleWidth - 14, ry, 6, 6);
+    if (!isLowQuality) {
+      const rivetStep = isMediumQuality ? 120 : 80;
+      for (let ry = billboardBottom + 40; ry < billboardBottom + height - 40; ry += rivetStep) {
+        this.platformGraphics.fillRect(leftPoleX + 8, ry, 6, 6);
+        this.platformGraphics.fillRect(leftPoleX + poleWidth - 14, ry, 6, 6);
+      }
     }
 
     // Right pole with shading
@@ -4477,44 +5358,39 @@ export class GameScene extends Phaser.Scene {
     this.platformGraphics.fillRect(rightPoleX + poleWidth - 6, billboardBottom, 6, height);
     // Rivets on right pole
     this.platformGraphics.fillStyle(0x555555);
-    for (let ry = billboardBottom + 40; ry < billboardBottom + height - 40; ry += 80) {
-      this.platformGraphics.fillRect(rightPoleX + 8, ry, 6, 6);
-      this.platformGraphics.fillRect(rightPoleX + poleWidth - 14, ry, 6, 6);
+    if (!isLowQuality) {
+      const rivetStep = isMediumQuality ? 120 : 80;
+      for (let ry = billboardBottom + 40; ry < billboardBottom + height - 40; ry += rivetStep) {
+        this.platformGraphics.fillRect(rightPoleX + 8, ry, 6, 6);
+        this.platformGraphics.fillRect(rightPoleX + poleWidth - 14, ry, 6, 6);
+      }
     }
 
     // Pole cross braces with shading
-    this.platformGraphics.fillStyle(0x3a3a3a);
-    this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 80, billboardWidth - poleSpacing * 2, 12);
-    this.platformGraphics.fillStyle(0x4a4a4a); // Top highlight
-    this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 80, billboardWidth - poleSpacing * 2, 3);
-    this.platformGraphics.fillStyle(0x3a3a3a);
-    this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 200, billboardWidth - poleSpacing * 2, 12);
-    this.platformGraphics.fillStyle(0x4a4a4a);
-    this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 200, billboardWidth - poleSpacing * 2, 3);
+    if (!isLowQuality) {
+      this.platformGraphics.fillStyle(0x3a3a3a);
+      this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 80, billboardWidth - poleSpacing * 2, 12);
+      this.platformGraphics.fillStyle(0x4a4a4a); // Top highlight
+      this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 80, billboardWidth - poleSpacing * 2, 3);
+      if (!isMediumQuality) {
+        this.platformGraphics.fillStyle(0x3a3a3a);
+        this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 200, billboardWidth - poleSpacing * 2, 12);
+        this.platformGraphics.fillStyle(0x4a4a4a);
+        this.platformGraphics.fillRect(billboardX + poleSpacing, billboardBottom + 200, billboardWidth - poleSpacing * 2, 3);
+      }
+    }
 
-    // Billboard backing - large dark frame with pixel art detail
-    this.platformGraphics.fillStyle(0x0a0a0a);
-    this.platformGraphics.fillRect(billboardX - 12, billboardTop + 31, billboardWidth + 24, billboardHeight + 24);
-
-    // Billboard frame - metallic border with shading
-    this.platformGraphics.fillStyle(0x444444);
-    this.platformGraphics.fillRect(billboardX - 8, billboardTop + 35, billboardWidth + 16, billboardHeight + 16);
-    // Frame highlight (top/left)
-    this.platformGraphics.fillStyle(0x666666);
-    this.platformGraphics.fillRect(billboardX - 8, billboardTop + 35, billboardWidth + 16, 4);
-    this.platformGraphics.fillRect(billboardX - 8, billboardTop + 35, 4, billboardHeight + 16);
-    // Frame shadow (bottom/right)
-    this.platformGraphics.fillStyle(0x2a2a2a);
-    this.platformGraphics.fillRect(billboardX - 8, billboardTop + 35 + billboardHeight + 12, billboardWidth + 16, 4);
-    this.platformGraphics.fillRect(billboardX + billboardWidth + 4, billboardTop + 35, 4, billboardHeight + 16);
-
-    // Inner frame
-    this.platformGraphics.fillStyle(0x555555);
-    this.platformGraphics.fillRect(billboardX - 4, billboardTop + 39, billboardWidth + 8, billboardHeight + 8);
-
-    // Billboard face background (in case image doesn't cover)
-    this.platformGraphics.fillStyle(0x222222);
-    this.platformGraphics.fillRect(billboardX, billboardTop + 43, billboardWidth, billboardHeight);
+    // Billboard backing/frame (cached sprite)
+    let frameSprite = this.billboardFrameSprites.get(worldX);
+    if (!frameSprite) {
+      frameSprite = this.add.image(0, 0, this.billboardFrameTextureKey);
+      frameSprite.setOrigin(0, 0);
+      frameSprite.setDepth(12);
+      this.billboardFrameSprites.set(worldX, frameSprite);
+    }
+    frameSprite.setVisible(true);
+    frameSprite.setScale(billboardWidth / 480, billboardWidth / 480);
+    frameSprite.setPosition(billboardX - 20, billboardTop + 10);
 
     // Get or create billboard sprite for the banner image
     const bannerName = this.bannerImages[bannerIndex % this.bannerImages.length];
@@ -4544,8 +5420,9 @@ export class GameScene extends Phaser.Scene {
     );
 
     // SPOTLIGHTS illuminating the billboard from below
-    const numLights = 4;
+    const numLights = this.qualityLevel === 'low' ? 2 : (this.qualityLevel === 'medium' ? 3 : 4);
     const lightSpacing = billboardWidth / (numLights + 1);
+    const beamSteps = this.qualityLevel === 'low' ? 4 : (this.qualityLevel === 'medium' ? 6 : 8);
     for (let i = 1; i <= numLights; i++) {
       const lightX = billboardX + i * lightSpacing;
       const lightY = billboardTop + 43 + billboardHeight + 15;
@@ -4566,7 +5443,7 @@ export class GameScene extends Phaser.Scene {
       // Light beam (subtle triangle going up)
       this.platformGraphics.fillStyle(0xffeeaa, 0.15);
       // Draw beam as expanding rectangles
-      for (let beam = 0; beam < 8; beam++) {
+      for (let beam = 0; beam < beamSteps; beam++) {
         const beamY = lightY - 10 - beam * 15;
         const beamWidth = 10 + beam * 8;
         this.platformGraphics.fillStyle(0xffeeaa, 0.08 - beam * 0.008);
@@ -4579,32 +5456,37 @@ export class GameScene extends Phaser.Scene {
     this.platformGraphics.fillStyle(0x4a3321); // Dark wood base
     this.platformGraphics.fillRect(billboardX - 20, topWalkwayY, billboardWidth + 40, 12);
     // Wood plank lines
-    for (let plankX = billboardX - 20; plankX < billboardX + billboardWidth + 20; plankX += 30) {
-      this.platformGraphics.fillStyle(0x5a4331); // Plank highlight
-      this.platformGraphics.fillRect(plankX, topWalkwayY, 28, 3);
-      this.platformGraphics.fillStyle(0x3a2311); // Plank shadow/gap
-      this.platformGraphics.fillRect(plankX + 28, topWalkwayY, 2, 12);
+    if (!isLowQuality) {
+      const plankStep = isMediumQuality ? 45 : 30;
+      for (let plankX = billboardX - 20; plankX < billboardX + billboardWidth + 20; plankX += plankStep) {
+        this.platformGraphics.fillStyle(0x5a4331); // Plank highlight
+        this.platformGraphics.fillRect(plankX, topWalkwayY, 28, 3);
+        this.platformGraphics.fillStyle(0x3a2311); // Plank shadow/gap
+        this.platformGraphics.fillRect(plankX + 28, topWalkwayY, 2, 12);
+      }
     }
     // Platform edge highlight
     this.platformGraphics.fillStyle(0x6a5341);
     this.platformGraphics.fillRect(billboardX - 20, topWalkwayY, billboardWidth + 40, 2);
 
     // Railing on top walkway with pixel art shading
-    // Left railing post
-    this.platformGraphics.fillStyle(0x666666);
-    this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, 6, 25);
-    this.platformGraphics.fillStyle(0x888888); // Highlight
-    this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, 2, 25);
-    // Right railing post
-    this.platformGraphics.fillStyle(0x666666);
-    this.platformGraphics.fillRect(billboardX + billboardWidth + 14, topWalkwayY - 25, 6, 25);
-    this.platformGraphics.fillStyle(0x888888);
-    this.platformGraphics.fillRect(billboardX + billboardWidth + 14, topWalkwayY - 25, 2, 25);
-    // Top railing bar
-    this.platformGraphics.fillStyle(0x666666);
-    this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, billboardWidth + 40, 6);
-    this.platformGraphics.fillStyle(0x888888);
-    this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, billboardWidth + 40, 2);
+    if (!isLowQuality) {
+      // Left railing post
+      this.platformGraphics.fillStyle(0x666666);
+      this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, 6, 25);
+      this.platformGraphics.fillStyle(0x888888); // Highlight
+      this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, 2, 25);
+      // Right railing post
+      this.platformGraphics.fillStyle(0x666666);
+      this.platformGraphics.fillRect(billboardX + billboardWidth + 14, topWalkwayY - 25, 6, 25);
+      this.platformGraphics.fillStyle(0x888888);
+      this.platformGraphics.fillRect(billboardX + billboardWidth + 14, topWalkwayY - 25, 2, 25);
+      // Top railing bar
+      this.platformGraphics.fillStyle(0x666666);
+      this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, billboardWidth + 40, 6);
+      this.platformGraphics.fillStyle(0x888888);
+      this.platformGraphics.fillRect(billboardX - 20, topWalkwayY - 25, billboardWidth + 40, 2);
+    }
 
     // Organic snow on top walkway
     this.drawOrganicSnow(billboardX - 20, topWalkwayY, billboardWidth + 40, worldX);
@@ -4612,11 +5494,14 @@ export class GameScene extends Phaser.Scene {
     // BOTTOM WALKWAY - the original platform surface with pixel art planks
     this.platformGraphics.fillStyle(0x4a3321);
     this.platformGraphics.fillRect(px - 20, py, pw + 40, 15);
-    for (let plankX = px - 20; plankX < px + pw + 20; plankX += 30) {
-      this.platformGraphics.fillStyle(0x5a4331);
-      this.platformGraphics.fillRect(plankX, py, 28, 3);
-      this.platformGraphics.fillStyle(0x3a2311);
-      this.platformGraphics.fillRect(plankX + 28, py, 2, 15);
+    if (!isLowQuality) {
+      const plankStep = isMediumQuality ? 45 : 30;
+      for (let plankX = px - 20; plankX < px + pw + 20; plankX += plankStep) {
+        this.platformGraphics.fillStyle(0x5a4331);
+        this.platformGraphics.fillRect(plankX, py, 28, 3);
+        this.platformGraphics.fillStyle(0x3a2311);
+        this.platformGraphics.fillRect(plankX + 28, py, 2, 15);
+      }
     }
     this.platformGraphics.fillStyle(0x6a5341);
     this.platformGraphics.fillRect(px - 20, py, pw + 40, 2);
@@ -4625,193 +5510,137 @@ export class GameScene extends Phaser.Scene {
     this.drawOrganicSnow(px - 20, py, pw + 40, worldX + 1000);
 
     // Safety lights on billboard corners with pixel art glow
-    // Top left light
-    this.platformGraphics.fillStyle(0x440000);
-    this.platformGraphics.fillRect(billboardX - 10, billboardTop + 37, 12, 12);
-    this.platformGraphics.fillStyle(0xff4444);
-    this.platformGraphics.fillRect(billboardX - 8, billboardTop + 39, 8, 8);
-    this.platformGraphics.fillStyle(0xff8888);
-    this.platformGraphics.fillRect(billboardX - 6, billboardTop + 41, 4, 4);
+    if (!isLowQuality) {
+      // Top left light
+      this.platformGraphics.fillStyle(0x440000);
+      this.platformGraphics.fillRect(billboardX - 10, billboardTop + 37, 12, 12);
+      this.platformGraphics.fillStyle(0xff4444);
+      this.platformGraphics.fillRect(billboardX - 8, billboardTop + 39, 8, 8);
+      this.platformGraphics.fillStyle(0xff8888);
+      this.platformGraphics.fillRect(billboardX - 6, billboardTop + 41, 4, 4);
 
-    // Top right light
-    this.platformGraphics.fillStyle(0x440000);
-    this.platformGraphics.fillRect(billboardX + billboardWidth - 2, billboardTop + 37, 12, 12);
-    this.platformGraphics.fillStyle(0xff4444);
-    this.platformGraphics.fillRect(billboardX + billboardWidth, billboardTop + 39, 8, 8);
-    this.platformGraphics.fillStyle(0xff8888);
-    this.platformGraphics.fillRect(billboardX + billboardWidth + 2, billboardTop + 41, 4, 4);
+      // Top right light
+      this.platformGraphics.fillStyle(0x440000);
+      this.platformGraphics.fillRect(billboardX + billboardWidth - 2, billboardTop + 37, 12, 12);
+      this.platformGraphics.fillStyle(0xff4444);
+      this.platformGraphics.fillRect(billboardX + billboardWidth, billboardTop + 39, 8, 8);
+      this.platformGraphics.fillStyle(0xff8888);
+      this.platformGraphics.fillRect(billboardX + billboardWidth + 2, billboardTop + 41, 4, 4);
+    }
   }
 
   private drawTrain(px: number, py: number, pw: number, height: number, textIndex: number, worldX: number = 0): void {
     const trainHeight = 100; // Much taller train cars
     const snowDepth = 4; // Snow thickness on roof (matches drawOrganicSnow visual)
     const trainTop = py + snowDepth; // Train body starts below the snow
+    const isLowQuality = this.qualityLevel === 'low';
+    const isMediumQuality = this.qualityLevel === 'medium';
 
-    // Bridge structure underneath - metal trestle style with pixel art shading
+    // Bridge structure underneath - drawn on trestleGraphics (depth 5, behind buildings at depth 10)
     // Main bridge beam with shading
-    this.platformGraphics.fillStyle(0x2a2a2a); // Dark base
-    this.platformGraphics.fillRect(px, trainTop + trainHeight, pw, 20);
-    this.platformGraphics.fillStyle(0x4a4a4a); // Top highlight
-    this.platformGraphics.fillRect(px, trainTop + trainHeight, pw, 4);
-    this.platformGraphics.fillStyle(0x1a1a1a); // Bottom shadow
-    this.platformGraphics.fillRect(px, trainTop + trainHeight + 16, pw, 4);
+    this.trestleGraphics.fillStyle(0x2a2a2a); // Dark base
+    this.trestleGraphics.fillRect(px, trainTop + trainHeight, pw, 20);
+    this.trestleGraphics.fillStyle(0x4a4a4a); // Top highlight
+    this.trestleGraphics.fillRect(px, trainTop + trainHeight, pw, 4);
+    this.trestleGraphics.fillStyle(0x1a1a1a); // Bottom shadow
+    this.trestleGraphics.fillRect(px, trainTop + trainHeight + 16, pw, 4);
 
     // Diagonal trestle supports with pixel art shading
-    const supportSpacing = 120;
+    const supportSpacing = isLowQuality ? 180 : (isMediumQuality ? 150 : 120);
     const rightEdge = px + pw;
     for (let sx = px; sx < rightEdge; sx += supportSpacing) {
       // Vertical pillars with shading
       // Left pillar (always draw if sx is in bounds)
       if (sx + 15 <= rightEdge) {
-        this.platformGraphics.fillStyle(0x3a3a3a);
-        this.platformGraphics.fillRect(sx, trainTop + trainHeight, 15, height);
-        this.platformGraphics.fillStyle(0x5a5a5a); // Left highlight
-        this.platformGraphics.fillRect(sx, trainTop + trainHeight, 3, height);
-        this.platformGraphics.fillStyle(0x2a2a2a); // Right shadow
-        this.platformGraphics.fillRect(sx + 12, trainTop + trainHeight, 3, height);
+        this.trestleGraphics.fillStyle(0x3a3a3a);
+        this.trestleGraphics.fillRect(sx, trainTop + trainHeight, 15, height);
+        this.trestleGraphics.fillStyle(0x5a5a5a); // Left highlight
+        this.trestleGraphics.fillRect(sx, trainTop + trainHeight, 3, height);
+        this.trestleGraphics.fillStyle(0x2a2a2a); // Right shadow
+        this.trestleGraphics.fillRect(sx + 12, trainTop + trainHeight, 3, height);
       }
 
       // Right pillar (only if it fits within bounds)
       if (sx + supportSpacing <= rightEdge) {
-        this.platformGraphics.fillStyle(0x3a3a3a);
-        this.platformGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 15, height);
-        this.platformGraphics.fillStyle(0x5a5a5a); // Left highlight
-        this.platformGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 3, height);
-        this.platformGraphics.fillStyle(0x2a2a2a); // Right shadow
-        this.platformGraphics.fillRect(sx + supportSpacing - 3, trainTop + trainHeight, 3, height);
+        this.trestleGraphics.fillStyle(0x3a3a3a);
+        this.trestleGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 15, height);
+        this.trestleGraphics.fillStyle(0x5a5a5a); // Left highlight
+        this.trestleGraphics.fillRect(sx + supportSpacing - 15, trainTop + trainHeight, 3, height);
+        this.trestleGraphics.fillStyle(0x2a2a2a); // Right shadow
+        this.trestleGraphics.fillRect(sx + supportSpacing - 3, trainTop + trainHeight, 3, height);
 
         // Cross braces with shading (only between pillar pairs)
-        const braceHeight = 200;
-        for (let by = trainTop + trainHeight + 20; by < trainTop + trainHeight + height - braceHeight; by += braceHeight + 40) {
-          this.platformGraphics.fillStyle(0x3a3a3a);
-          this.platformGraphics.fillRect(sx + 5, by, supportSpacing - 10, 8);
-          this.platformGraphics.fillStyle(0x4a4a4a); // Top edge highlight
-          this.platformGraphics.fillRect(sx + 5, by, supportSpacing - 10, 2);
-          this.platformGraphics.fillStyle(0x3a3a3a);
-          this.platformGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 8);
-          this.platformGraphics.fillStyle(0x4a4a4a);
-          this.platformGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 2);
+        if (!isLowQuality) {
+          const braceHeight = 200;
+          const braceStep = isMediumQuality ? braceHeight + 80 : braceHeight + 40;
+          for (let by = trainTop + trainHeight + 20; by < trainTop + trainHeight + height - braceHeight; by += braceStep) {
+            this.trestleGraphics.fillStyle(0x3a3a3a);
+            this.trestleGraphics.fillRect(sx + 5, by, supportSpacing - 10, 8);
+            this.trestleGraphics.fillStyle(0x4a4a4a); // Top edge highlight
+            this.trestleGraphics.fillRect(sx + 5, by, supportSpacing - 10, 2);
+            if (!isMediumQuality) {
+              this.trestleGraphics.fillStyle(0x3a3a3a);
+              this.trestleGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 8);
+              this.trestleGraphics.fillStyle(0x4a4a4a);
+              this.trestleGraphics.fillRect(sx + 5, by + braceHeight / 2, supportSpacing - 10, 2);
+            }
+          }
         }
 
         // Rivets on pillars
-        this.platformGraphics.fillStyle(0x666666);
-        for (let ry = trainTop + trainHeight + 30; ry < trainTop + trainHeight + height - 30; ry += 60) {
-          this.platformGraphics.fillRect(sx + 5, ry, 4, 4);
-          this.platformGraphics.fillRect(sx + supportSpacing - 9, ry, 4, 4);
+        if (!isLowQuality) {
+          this.trestleGraphics.fillStyle(0x666666);
+          const rivetStep = isMediumQuality ? 90 : 60;
+          for (let ry = trainTop + trainHeight + 30; ry < trainTop + trainHeight + height - 30; ry += rivetStep) {
+            this.trestleGraphics.fillRect(sx + 5, ry, 4, 4);
+            this.trestleGraphics.fillRect(sx + supportSpacing - 9, ry, 4, 4);
+          }
         }
       }
     }
 
-    // Rails on top of bridge with pixel art detail
-    this.platformGraphics.fillStyle(0x444444);
-    this.platformGraphics.fillRect(px, trainTop + trainHeight - 10, pw, 10);
+    // Rails on top of bridge with pixel art detail (behind buildings)
+    this.trestleGraphics.fillStyle(0x444444);
+    this.trestleGraphics.fillRect(px, trainTop + trainHeight - 10, pw, 10);
     // Rail tracks - metallic
-    this.platformGraphics.fillStyle(0x888888);
-    this.platformGraphics.fillRect(px, trainTop + trainHeight - 10, pw, 3);
-    this.platformGraphics.fillStyle(0x666666);
-    this.platformGraphics.fillRect(px, trainTop + trainHeight - 4, pw, 3);
+    this.trestleGraphics.fillStyle(0x888888);
+    this.trestleGraphics.fillRect(px, trainTop + trainHeight - 10, pw, 3);
+    this.trestleGraphics.fillStyle(0x666666);
+    this.trestleGraphics.fillRect(px, trainTop + trainHeight - 4, pw, 3);
     // Rail ties
-    for (let tx = px; tx < px + pw; tx += 30) {
-      this.platformGraphics.fillStyle(0x3a2820);
-      this.platformGraphics.fillRect(tx, trainTop + trainHeight - 8, 20, 6);
+    const tieSpacing = isLowQuality ? 60 : (isMediumQuality ? 45 : 30);
+    for (let tx = px; tx < px + pw; tx += tieSpacing) {
+      this.trestleGraphics.fillStyle(0x3a2820);
+      this.trestleGraphics.fillRect(tx, trainTop + trainHeight - 8, 20, 6);
     }
 
     // Train cars - multiple cars along the length
-    const carLength = 200;
+    const carLength = 220;
     const carGap = 15;
     let carX = px + 20;
     let carIndex = 0;
 
+    if (isLowQuality) {
+      this.trestleGraphics.fillStyle(0xf8f8ff);
+      this.trestleGraphics.fillRect(px + 20, py, pw - 40, 3);
+    }
+
     while (carX + carLength < px + pw - 20) {
-      // Train car body with pixel art shading - roof at trainTop, body below
-      // Main body (below the roof)
-      this.platformGraphics.fillStyle(0x8b2500);
-      this.platformGraphics.fillRect(carX, trainTop + 8, carLength, trainHeight - 18);
-
-      // Left side highlight
-      this.platformGraphics.fillStyle(0xab4520);
-      this.platformGraphics.fillRect(carX, trainTop + 8, 4, trainHeight - 18);
-
-      // Right side shadow
-      this.platformGraphics.fillStyle(0x5b1500);
-      this.platformGraphics.fillRect(carX + carLength - 4, trainTop + 8, 4, trainHeight - 18);
-
-      // Bottom edge shadow
-      this.platformGraphics.fillStyle(0x4b1000);
-      this.platformGraphics.fillRect(carX, trainTop + trainHeight - 14, carLength, 4);
-
-      // Car roof with shading - aligned with collision surface (trainTop)
-      this.platformGraphics.fillStyle(0x5a1a00);
-      this.platformGraphics.fillRect(carX, trainTop, carLength, 8);
-      this.platformGraphics.fillStyle(0x7a3a20); // Roof highlight
-      this.platformGraphics.fillRect(carX, trainTop, carLength, 2);
-      this.platformGraphics.fillStyle(0x3a0a00); // Roof shadow
-      this.platformGraphics.fillRect(carX, trainTop + 6, carLength, 2);
+      const carKey = Math.floor(worldX + carIndex * 1000);
+      let carSprite = this.trainSprites.get(carKey);
+      if (!carSprite) {
+        carSprite = this.add.image(0, 0, this.trainTextureKey);
+        carSprite.setOrigin(0, 0);
+        carSprite.setDepth(5); // Same depth as trestle, behind buildings
+        this.trainSprites.set(carKey, carSprite);
+      }
+      carSprite.setPosition(carX, trainTop);
+      carSprite.setVisible(true);
 
       // Organic snow on car roof - use stable worldX + carIndex for seed
-      // Snow sits at py (collision level), train body is below at trainTop
-      this.drawOrganicSnow(carX + 5, py, carLength - 10, worldX + carIndex * 1000);
-
-      // Car details - door with pixel art frame (adjusted for roof at trainTop)
-      this.platformGraphics.fillStyle(0x4a1000); // Door recess shadow
-      this.platformGraphics.fillRect(carX + carLength / 2 - 32, trainTop + 11, 64, 67);
-      this.platformGraphics.fillStyle(0x6b1a00); // Door frame
-      this.platformGraphics.fillRect(carX + carLength / 2 - 30, trainTop + 13, 60, 65);
-      this.platformGraphics.fillStyle(0x5a1000); // Door main
-      this.platformGraphics.fillRect(carX + carLength / 2 - 25, trainTop + 18, 50, 55);
-      // Door handle
-      this.platformGraphics.fillStyle(0x888888);
-      this.platformGraphics.fillRect(carX + carLength / 2 + 15, trainTop + 43, 6, 12);
-
-      // Side windows/vents with pixel art detail
-      this.platformGraphics.fillStyle(0x222222); // Window recess
-      this.platformGraphics.fillRect(carX + 18, trainTop + 21, 39, 29);
-      this.platformGraphics.fillRect(carX + carLength - 57, trainTop + 21, 39, 29);
-      this.platformGraphics.fillStyle(0x333344); // Window glass
-      this.platformGraphics.fillRect(carX + 20, trainTop + 23, 35, 25);
-      this.platformGraphics.fillRect(carX + carLength - 55, trainTop + 23, 35, 25);
-      // Window highlight
-      this.platformGraphics.fillStyle(0x555566);
-      this.platformGraphics.fillRect(carX + 20, trainTop + 23, 35, 3);
-      this.platformGraphics.fillRect(carX + carLength - 55, trainTop + 23, 35, 3);
-
-      // Horizontal rivet lines on car body
-      this.platformGraphics.fillStyle(0x7b3510);
-      for (let ry = trainTop + 33; ry < trainTop + trainHeight - 20; ry += 20) {
-        this.platformGraphics.fillRect(carX + 8, ry, carLength - 16, 2);
+      if (!isLowQuality) {
+        this.drawOrganicSnow(carX + 5, py, carLength - 10, worldX + carIndex * 1000, this.trestleGraphics);
       }
-
-      // Wheel assemblies (bogies) with better shading
-      // Front bogie
-      this.platformGraphics.fillStyle(0x2a2a2a);
-      this.platformGraphics.fillRect(carX + 15, trainTop + trainHeight - 17, 50, 14);
-      this.platformGraphics.fillStyle(0x3a3a3a); // Bogie highlight
-      this.platformGraphics.fillRect(carX + 15, trainTop + trainHeight - 17, 50, 3);
-      // Wheels
-      this.platformGraphics.fillStyle(0x111111);
-      this.platformGraphics.fillCircle(carX + 30, trainTop + trainHeight - 5, 12);
-      this.platformGraphics.fillCircle(carX + 50, trainTop + trainHeight - 5, 12);
-      this.platformGraphics.fillStyle(0x333333); // Wheel rim
-      this.platformGraphics.fillCircle(carX + 30, trainTop + trainHeight - 5, 9);
-      this.platformGraphics.fillCircle(carX + 50, trainTop + trainHeight - 5, 9);
-      this.platformGraphics.fillStyle(0x555555); // Wheel hub
-      this.platformGraphics.fillCircle(carX + 30, trainTop + trainHeight - 5, 4);
-      this.platformGraphics.fillCircle(carX + 50, trainTop + trainHeight - 5, 4);
-
-      // Rear bogie
-      this.platformGraphics.fillStyle(0x2a2a2a);
-      this.platformGraphics.fillRect(carX + carLength - 65, trainTop + trainHeight - 17, 50, 14);
-      this.platformGraphics.fillStyle(0x3a3a3a);
-      this.platformGraphics.fillRect(carX + carLength - 65, trainTop + trainHeight - 17, 50, 3);
-      this.platformGraphics.fillStyle(0x111111);
-      this.platformGraphics.fillCircle(carX + carLength - 50, trainTop + trainHeight - 5, 12);
-      this.platformGraphics.fillCircle(carX + carLength - 30, trainTop + trainHeight - 5, 12);
-      this.platformGraphics.fillStyle(0x333333);
-      this.platformGraphics.fillCircle(carX + carLength - 50, trainTop + trainHeight - 5, 9);
-      this.platformGraphics.fillCircle(carX + carLength - 30, trainTop + trainHeight - 5, 9);
-      this.platformGraphics.fillStyle(0x555555);
-      this.platformGraphics.fillCircle(carX + carLength - 50, trainTop + trainHeight - 5, 4);
-      this.platformGraphics.fillCircle(carX + carLength - 30, trainTop + trainHeight - 5, 4);
 
       carX += carLength + carGap;
       carIndex++;
@@ -4826,40 +5655,50 @@ export class GameScene extends Phaser.Scene {
     const bannerX = px + pw / 2 - bannerWidth / 2;
     const bannerY = trainTop + 10;
 
-    // Banner outer frame (dark)
-    this.platformGraphics.fillStyle(0x003300);
-    this.platformGraphics.fillRect(bannerX - 6, bannerY - 6, bannerWidth + 12, bannerHeight + 12);
+    if (isLowQuality) {
+      // Simplified banner
+      this.platformGraphics.fillStyle(0x006600);
+      this.platformGraphics.fillRect(bannerX - 2, bannerY - 2, bannerWidth + 4, bannerHeight + 4);
+      this.platformGraphics.fillStyle(0xcc0000);
+      this.platformGraphics.fillRect(bannerX, bannerY, bannerWidth, bannerHeight);
+    } else {
+      // Banner outer frame (dark)
+      this.platformGraphics.fillStyle(0x003300);
+      this.platformGraphics.fillRect(bannerX - 6, bannerY - 6, bannerWidth + 12, bannerHeight + 12);
 
-    // Banner green border with shading
-    this.platformGraphics.fillStyle(0x006600);
-    this.platformGraphics.fillRect(bannerX - 4, bannerY - 4, bannerWidth + 8, bannerHeight + 8);
-    this.platformGraphics.fillStyle(0x008800); // Top/left highlight
-    this.platformGraphics.fillRect(bannerX - 4, bannerY - 4, bannerWidth + 8, 2);
-    this.platformGraphics.fillRect(bannerX - 4, bannerY - 4, 2, bannerHeight + 8);
-    this.platformGraphics.fillStyle(0x004400); // Bottom/right shadow
-    this.platformGraphics.fillRect(bannerX - 4, bannerY + bannerHeight + 2, bannerWidth + 8, 2);
-    this.platformGraphics.fillRect(bannerX + bannerWidth + 2, bannerY - 4, 2, bannerHeight + 8);
+      // Banner green border with shading
+      this.platformGraphics.fillStyle(0x006600);
+      this.platformGraphics.fillRect(bannerX - 4, bannerY - 4, bannerWidth + 8, bannerHeight + 8);
+      this.platformGraphics.fillStyle(0x008800); // Top/left highlight
+      this.platformGraphics.fillRect(bannerX - 4, bannerY - 4, bannerWidth + 8, 2);
+      this.platformGraphics.fillRect(bannerX - 4, bannerY - 4, 2, bannerHeight + 8);
+      this.platformGraphics.fillStyle(0x004400); // Bottom/right shadow
+      this.platformGraphics.fillRect(bannerX - 4, bannerY + bannerHeight + 2, bannerWidth + 8, 2);
+      this.platformGraphics.fillRect(bannerX + bannerWidth + 2, bannerY - 4, 2, bannerHeight + 8);
 
-    // Banner red center with shading
-    this.platformGraphics.fillStyle(0xcc0000);
-    this.platformGraphics.fillRect(bannerX, bannerY, bannerWidth, bannerHeight);
-    this.platformGraphics.fillStyle(0xee2222); // Top highlight
-    this.platformGraphics.fillRect(bannerX, bannerY, bannerWidth, 3);
-    this.platformGraphics.fillStyle(0x990000); // Bottom shadow
-    this.platformGraphics.fillRect(bannerX, bannerY + bannerHeight - 3, bannerWidth, 3);
+      // Banner red center with shading
+      this.platformGraphics.fillStyle(0xcc0000);
+      this.platformGraphics.fillRect(bannerX, bannerY, bannerWidth, bannerHeight);
+      this.platformGraphics.fillStyle(0xee2222); // Top highlight
+      this.platformGraphics.fillRect(bannerX, bannerY, bannerWidth, 3);
+      this.platformGraphics.fillStyle(0x990000); // Bottom shadow
+      this.platformGraphics.fillRect(bannerX, bannerY + bannerHeight - 3, bannerWidth, 3);
 
-    // Decorative corner ornaments with pixel art
-    this.platformGraphics.fillStyle(0xddbb00);
-    this.platformGraphics.fillRect(bannerX - 2, bannerY - 2, 10, 10);
-    this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY - 2, 10, 10);
-    this.platformGraphics.fillRect(bannerX - 2, bannerY + bannerHeight - 8, 10, 10);
-    this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY + bannerHeight - 8, 10, 10);
-    // Ornament highlights
-    this.platformGraphics.fillStyle(0xffee44);
-    this.platformGraphics.fillRect(bannerX - 2, bannerY - 2, 10, 2);
-    this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY - 2, 10, 2);
-    this.platformGraphics.fillRect(bannerX - 2, bannerY + bannerHeight - 8, 10, 2);
-    this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY + bannerHeight - 8, 10, 2);
+      if (!isMediumQuality) {
+        // Decorative corner ornaments with pixel art
+        this.platformGraphics.fillStyle(0xddbb00);
+        this.platformGraphics.fillRect(bannerX - 2, bannerY - 2, 10, 10);
+        this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY - 2, 10, 10);
+        this.platformGraphics.fillRect(bannerX - 2, bannerY + bannerHeight - 8, 10, 10);
+        this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY + bannerHeight - 8, 10, 10);
+        // Ornament highlights
+        this.platformGraphics.fillStyle(0xffee44);
+        this.platformGraphics.fillRect(bannerX - 2, bannerY - 2, 10, 2);
+        this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY - 2, 10, 2);
+        this.platformGraphics.fillRect(bannerX - 2, bannerY + bannerHeight - 8, 10, 2);
+        this.platformGraphics.fillRect(bannerX + bannerWidth - 8, bannerY + bannerHeight - 8, 10, 2);
+      }
+    }
 
     // Get or create text object for this train
     while (this.trainSignTexts.length <= textIndex) {

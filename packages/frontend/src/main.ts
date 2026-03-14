@@ -86,7 +86,7 @@ function handleDiscordSave(): void {
   if (name.length >= 2) {
     playerDiscordName = name;
     storeDiscordName(name);
-    updateWalletButtonWithName();
+    walletBtn.textContent = playerDiscordName;
   }
   hideDiscordModal();
 }
@@ -120,7 +120,7 @@ discordModal.addEventListener('click', (e) => {
 
 // Update wallet button UI to show disconnected state
 function showWalletDisconnected(): void {
-  walletBtn.textContent = 'Connect Wallet';
+  walletBtn.textContent = playerDiscordName || 'Set Name';
   walletBtn.classList.remove('connected');
   walletBtn.disabled = false;
   testnetPill.style.display = 'none';
@@ -153,58 +153,9 @@ async function attemptAutoReconnect(): Promise<void> {
   }
 }
 
-// Handle wallet connection
-walletBtn.addEventListener('click', async () => {
-  console.log('[Main] Wallet button clicked');
-  console.log('[Main] isWalletConnected:', isWalletConnected());
-  console.log('[Main] isAutoReconnectInProgress:', isAutoReconnectInProgress());
-
-  // If already connected, open Discord modal to edit name
-  if (isWalletConnected()) {
-    console.log('[Main] Already connected, opening Discord modal for edit');
-    showDiscordModal();
-    return;
-  }
-
-  // Don't start connection if auto-reconnect is in progress
-  if (isAutoReconnectInProgress()) {
-    console.log('[Main] Skipping - auto-reconnect in progress');
-    return;
-  }
-
-  console.log('[Main] Opening wallet modal...');
-  walletBtn.disabled = true;
-  walletBtn.textContent = 'Connecting...';
-
-  try {
-    const pubkey = await connectWallet();
-    showWalletConnected(pubkey);
-
-    // Show Discord modal if no name set
-    if (!playerDiscordName) {
-      const storedDiscord = getStoredDiscordName();
-      if (storedDiscord) {
-        playerDiscordName = storedDiscord;
-        updateWalletButtonWithName();
-      } else {
-        // Show Discord modal for first-time setup
-        showDiscordModal();
-      }
-    }
-  } catch (err) {
-    console.error('Wallet connection failed:', err);
-    walletBtn.textContent = 'Connect Wallet';
-    walletBtn.disabled = false;
-
-    // Check if it's a wrong network error and show Santa message
-    const errorMessage = err instanceof Error ? err.message : String(err);
-    if (errorMessage.includes('Wrong network') && game) {
-      const scene = game.scene.getScene('GameScene') as GameScene;
-      if (scene) {
-        scene.showMessage('Make sure your\nwallet is set\nto Mainnet!');
-      }
-    }
-  }
+// Handle name button click - always opens discord name modal
+walletBtn.addEventListener('click', () => {
+  showDiscordModal();
 });
 
 // Handle logout button click
@@ -216,6 +167,13 @@ logoutBtn.addEventListener('click', () => {
 
 // Initialize UI (leaderboard and stats modals)
 initUI();
+
+// Restore stored name on load
+const storedName = getStoredDiscordName();
+if (storedName) {
+  playerDiscordName = storedName;
+  walletBtn.textContent = storedName;
+}
 
 // Attempt auto-reconnect on load
 attemptAutoReconnect();
@@ -234,6 +192,7 @@ function startGame(): void {
     scene: [GameScene],
     pixelArt: true,
     roundPixels: true,
+    antialias: false,
   };
 
   game = new Phaser.Game(config);
@@ -250,5 +209,5 @@ function startGame(): void {
   });
 }
 
-// Start the game on page load
-startGame();
+// Wait for pixel art font to load, then start the game
+document.fonts.load('12px "Press Start 2P"').catch(() => {}).then(() => startGame());
