@@ -16,10 +16,10 @@ const STORAGE_KEYS = {
   DISCORD_NAME: 'santarunner_discord_name',
 } as const;
 
-// Network configuration - MAINNET for production
-export const REQUIRED_NETWORK = WalletNetwork.PUBLIC;
-export const NETWORK_NAME = 'Mainnet';
-export const REQUIRED_NETWORK_PASSPHRASE = 'Public Global Stellar Network ; September 2015';
+// Network configuration - TESTNET
+export const REQUIRED_NETWORK = WalletNetwork.TESTNET;
+export const NETWORK_NAME = 'Testnet';
+export const REQUIRED_NETWORK_PASSPHRASE = 'Test SDF Network ; September 2015';
 
 let kit: StellarWalletsKit | null = null;
 let connectedPubkey: string | null = null;

@@ -8,7 +8,7 @@ import {
   Constants,
 } from '@santa-runner/simulation';
 import { startRun, submitRun, getPlayerStats, keepAlive, type ReplayData } from '../api';
-import { getConnectedPubkey, onWalletConnectionChange, isWalletConnected } from '../wallet';
+import { getConnectedPubkey, onWalletConnectionChange, isWalletConnected, connectWallet } from '../wallet';
 import { getDiscordName } from '../main';
 
 // Generate a persistent guest pubkey for players without a wallet
@@ -3202,6 +3202,9 @@ export class GameScene extends Phaser.Scene {
 
     const DEV_MODE = false;
 
+    const isRealRun = finalScore >= 12;
+    const walletConnected = !!getConnectedPubkey();
+
     if (!DEV_MODE) {
       try {
         const pubkey = getConnectedPubkey() || getGuestPubkey();
@@ -3228,8 +3231,44 @@ export class GameScene extends Phaser.Scene {
       statusEl.textContent = 'Dev mode';
     }
 
-    // Return to idle state after delay
-    this.time.delayedCall(2000, () => {
+    // If playing as guest with a real score, prompt to connect wallet
+    let walletPromptEl: HTMLDivElement | null = null;
+    if (!walletConnected && isRealRun) {
+      walletPromptEl = document.createElement('div');
+      walletPromptEl.style.cssText = [
+        'margin-top:20px',
+        'padding:12px 20px',
+        'background:rgba(196,30,58,0.85)',
+        'border:2px solid #ffcc00',
+        'border-radius:8px',
+        'cursor:pointer',
+        'font-size:13px',
+        'line-height:1.5',
+        'transition:background 0.2s',
+      ].join(';');
+      walletPromptEl.innerHTML = '🔗 Connect Freighter wallet to save scores to the leaderboard';
+      walletPromptEl.addEventListener('mouseenter', () => { walletPromptEl!.style.background = 'rgba(196,30,58,1)'; });
+      walletPromptEl.addEventListener('mouseleave', () => { walletPromptEl!.style.background = 'rgba(196,30,58,0.85)'; });
+      walletPromptEl.addEventListener('click', async () => {
+        walletPromptEl!.textContent = 'Connecting...';
+        walletPromptEl!.style.cursor = 'default';
+        try {
+          await connectWallet();
+          walletPromptEl!.textContent = '✓ Wallet connected! Your scores will be tracked from now on.';
+          walletPromptEl!.style.background = 'rgba(34,139,34,0.9)';
+          walletPromptEl!.style.borderColor = '#88ff88';
+          this.fetchPlayerStats();
+        } catch {
+          walletPromptEl!.innerHTML = '🔗 Connect Freighter wallet to save scores to the leaderboard';
+          walletPromptEl!.style.cursor = 'pointer';
+        }
+      });
+      overlayDiv.querySelector('div')!.appendChild(walletPromptEl);
+    }
+
+    // Return to idle state after delay (longer if showing wallet prompt)
+    const dismissDelay = (!walletConnected && isRealRun) ? 6000 : 2000;
+    this.time.delayedCall(dismissDelay, () => {
       overlayDiv.remove();
       this.isSubmitting = false;
       this.enterIdleState();

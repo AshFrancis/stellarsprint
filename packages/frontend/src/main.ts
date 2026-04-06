@@ -27,6 +27,7 @@ let game: Phaser.Game | null = null;
 // UI elements
 const gameUI = document.getElementById('game-ui') as HTMLDivElement;
 const walletBtn = document.getElementById('wallet-btn') as HTMLButtonElement;
+const guestNameBtn = document.getElementById('guest-name-btn') as HTMLButtonElement;
 const testnetPill = document.getElementById('testnet-pill') as HTMLSpanElement;
 const logoutBtn = document.getElementById('logout-btn') as HTMLButtonElement;
 
@@ -51,6 +52,8 @@ function showWalletConnected(pubkey: string): void {
     walletBtn.textContent = addr;
   }
   walletBtn.classList.add('connected');
+  walletBtn.disabled = false;
+  guestNameBtn.style.display = 'none';
   testnetPill.style.display = 'inline-flex';
   logoutBtn.style.display = 'block';
 }
@@ -86,7 +89,10 @@ function handleDiscordSave(): void {
   if (name.length >= 2) {
     playerDiscordName = name;
     storeDiscordName(name);
-    walletBtn.textContent = playerDiscordName;
+    const pubkey = getConnectedPubkey();
+    if (pubkey) {
+      updateWalletButtonWithName();
+    }
   }
   hideDiscordModal();
 }
@@ -120,9 +126,10 @@ discordModal.addEventListener('click', (e) => {
 
 // Update wallet button UI to show disconnected state
 function showWalletDisconnected(): void {
-  walletBtn.textContent = playerDiscordName || 'Set Name';
+  walletBtn.textContent = 'Connect Wallet';
   walletBtn.classList.remove('connected');
   walletBtn.disabled = false;
+  guestNameBtn.style.display = '';
   testnetPill.style.display = 'none';
   logoutBtn.style.display = 'none';
 }
@@ -153,8 +160,35 @@ async function attemptAutoReconnect(): Promise<void> {
   }
 }
 
-// Handle name button click - always opens discord name modal
-walletBtn.addEventListener('click', () => {
+// Handle wallet button click
+walletBtn.addEventListener('click', async () => {
+  if (isWalletConnected()) {
+    // Already connected - let them update their display name
+    showDiscordModal();
+  } else {
+    // Not connected - attempt wallet connection
+    try {
+      walletBtn.disabled = true;
+      walletBtn.textContent = 'Connecting...';
+      const pubkey = await connectWallet();
+      const storedDiscord = getStoredDiscordName();
+      if (storedDiscord) {
+        playerDiscordName = storedDiscord;
+      }
+      showWalletConnected(pubkey);
+      if (!playerDiscordName) {
+        showDiscordModal();
+      }
+    } catch (err) {
+      showWalletDisconnected();
+      const msg = err instanceof Error ? err.message : 'Failed to connect wallet';
+      alert(msg);
+    }
+  }
+});
+
+// Handle guest name button click - opens discord modal without wallet
+guestNameBtn.addEventListener('click', () => {
   showDiscordModal();
 });
 
@@ -168,11 +202,10 @@ logoutBtn.addEventListener('click', () => {
 // Initialize UI (leaderboard and stats modals)
 initUI();
 
-// Restore stored name on load
+// Restore stored name on load (only update button text after wallet state is known)
 const storedName = getStoredDiscordName();
 if (storedName) {
   playerDiscordName = storedName;
-  walletBtn.textContent = storedName;
 }
 
 // Attempt auto-reconnect on load
