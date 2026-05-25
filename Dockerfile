@@ -1,71 +1,36 @@
-# Build stage
-FROM node:20-alpine AS builder
+# santa-runner backend — hardened multi-stage build.
+# Built ON the box from synced source (see ash-server1/projects/santarunner).
+# Only the backend ships; the frontend is deployed separately to Cloudflare Pages.
 
-# Install build dependencies for native modules (usb, etc)
-RUN apk add --no-cache python3 make g++ linux-headers eudev-dev
-
-# Install pnpm
-RUN corepack enable && corepack prepare pnpm@latest --activate
-
+# ---- builder ----
+FROM node:20-bookworm-slim AS builder
+# python3 + build-essential: only used if better-sqlite3 has no prebuilt binary
+# for this platform. Discarded with the builder stage regardless.
+RUN apt-get update && apt-get install -y --no-install-recommends python3 build-essential \
+    && rm -rf /var/lib/apt/lists/*
+RUN corepack enable && corepack prepare pnpm@9.15.0 --activate
 WORKDIR /app
-
-# Copy package files
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+# manifests first (layer cache). All 3 workspace pkgs so --frozen-lockfile is consistent.
+COPY pnpm-lock.yaml pnpm-workspace.yaml package.json ./
 COPY packages/simulation/package.json ./packages/simulation/
 COPY packages/backend/package.json ./packages/backend/
 COPY packages/frontend/package.json ./packages/frontend/
-
-# Install dependencies
 RUN pnpm install --frozen-lockfile
-
-# Copy source code
+# backend + its workspace dependency (simulation) — no frontend source
 COPY packages/simulation ./packages/simulation
 COPY packages/backend ./packages/backend
-COPY packages/frontend ./packages/frontend
-
-# Copy assets needed for frontend
-COPY logo.png ./
-COPY WalkingSackSanta-Sheet.png ./
-COPY IdleSackSanta-Sheet.png ./
-
-# Build simulation package
-RUN pnpm --filter simulation build
-
-# Build backend
-RUN pnpm --filter backend build
-
-# Build frontend
-RUN pnpm --filter frontend build
-
-# Production stage
-FROM node:20-alpine AS runner
-
-# Install runtime dependencies for native modules
-RUN apk add --no-cache python3 make g++ linux-headers eudev-dev
-
-# Install pnpm
-RUN corepack enable && corepack prepare pnpm@latest --activate
-
-WORKDIR /app
-
-# Copy package files for production install
-COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY packages/simulation/package.json ./packages/simulation/
-COPY packages/backend/package.json ./packages/backend/
-
-# Install production dependencies only
+RUN pnpm --filter "@santa-runner/backend..." build
+# prune dev dependencies (native modules already compiled in the step above)
 RUN pnpm install --frozen-lockfile --prod
 
-# Copy built artifacts
-COPY --from=builder /app/packages/simulation/dist ./packages/simulation/dist
-COPY --from=builder /app/packages/backend/dist ./packages/backend/dist
-COPY --from=builder /app/packages/frontend/dist ./packages/frontend/dist
-
-# Set environment
-ENV NODE_ENV=production
-ENV PORT=8080
-
+# ---- runner ----
+FROM node:20-bookworm-slim AS runner
+ENV NODE_ENV=production PORT=8080
+WORKDIR /app
+# whole tree: keeps the pnpm workspace symlinks + compiled better-sqlite3 intact
+COPY --from=builder --chown=node:node /app /app
+# SQLite data dir, owned by the non-root runtime user; mounted as a volume
+RUN mkdir -p /data && chown node:node /data
+USER node
 EXPOSE 8080
-
-# Run the backend
 CMD ["node", "packages/backend/dist/index.js"]

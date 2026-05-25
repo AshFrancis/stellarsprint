@@ -1,0 +1,5 @@
+# /api/* proxies through Pages's edge to the ash-server1 backend (cross-origin
+# server-side; the browser sees same-origin requests). Status 200 = rewrite.
+/api/*  https://api.santasprint.ashfrancis.com/api/:splat  200
+# SPA fallback for client-side routing.
+/*      /index.html                                        200

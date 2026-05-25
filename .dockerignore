@@ -1,0 +1,14 @@
+**/node_modules
+**/dist
+.git
+.github
+.claude
+contracts
+music
+banners
+*.png
+*.md
+fly.toml
+Caddyfile
+docker-compose.yml
+wrangler.toml
