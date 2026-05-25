@@ -1,3 +1,3 @@
-name = "santasprint"
+name = "santarunner"  # matches the Cloudflare Pages project; santasprint is just the public hostname
 pages_build_output_dir = "packages/frontend/dist"
 compatibility_date = "2026-05-16"

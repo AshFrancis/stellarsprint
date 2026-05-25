@@ -1,5 +1,4 @@
-# /api/* proxies through Pages's edge to the ash-server1 backend (cross-origin
-# server-side; the browser sees same-origin requests). Status 200 = rewrite.
-/api/*  https://api.santasprint.ashfrancis.com/api/:splat  200
-# SPA fallback for client-side routing.
-/*      /index.html                                        200
+# /api/* rewrites can't reach api.santasprint.ashfrancis.com — Pages only
+# does same-origin rewrites. The frontend now calls the backend by
+# absolute URL instead (see src/api.ts). Keeping only the SPA fallback.
+/*  /index.html  200

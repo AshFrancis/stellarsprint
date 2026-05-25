@@ -86,7 +86,7 @@ async function refreshState() {
   try {
     log('Fetching contract state from backend...', 'pending');
 
-    const response = await fetch('/api/leaderboard');
+    const response = await fetch('https://api.santasprint.ashfrancis.com/api/leaderboard');
     if (!response.ok) {
       throw new Error(`API error: ${response.status}`);
     }

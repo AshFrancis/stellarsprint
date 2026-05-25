@@ -72,7 +72,15 @@ export interface PlayerStatsResponse {
   createdAt: number;
 }
 
-const API_BASE = '/api';
+// Backend lives at a separate subdomain because Cloudflare Pages can't do
+// cross-origin server-side rewrites via _redirects — only same-origin.
+// Backend's `cors()` middleware allows any origin so cross-origin POSTs
+// from the browser work without further config.
+// Override at build time with VITE_API_BASE if you need to point at a
+// staging backend or local dev.
+const API_BASE =
+  (import.meta as any).env?.VITE_API_BASE ||
+  'https://api.santasprint.ashfrancis.com/api';
 
 /**
  * Cancel all active runs for a player
