@@ -20,7 +20,7 @@ jobs:
       # @santa-runner/simulation from its dist/ output.
       - run: pnpm -C packages/simulation run build
       - run: pnpm -C packages/frontend run build
-      - uses: cloudflare/wrangler-action@v3
+      - uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
